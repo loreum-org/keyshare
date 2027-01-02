@@ -127,8 +127,18 @@ The chosen library has **no public audit**. Before real money: get it audited (o
 
 Speed in a release build: key generation about 1 second, each signature about 10 ms (both parties on one machine).
 
+## Trying it on a local chain
+
+`scripts/anvil-threshold-test.sh` runs the whole thing on [Anvil](https://getfoundry.sh) in about ten seconds, with nothing to fund by hand. It makes a key, moves share 2 into a separate co-signer folder, signs a policy (a $20 per-send cap, one allowed recipient), and starts `cosigner-serve` and `serve` as two processes. Then it funds the threshold address and sends through the bot server as an AI client would. One $5 send lands, signed by both shares. Sends over the cap, exactly at the cap (gas takes it over) and to a stranger are refused. It checks the chain shows the transaction from the threshold address and prints `PASS`.
+
+```sh
+cargo build --release -p keyshare-mcp
+scripts/anvil-threshold-test.sh      # needs anvil and cast on PATH
+```
+
+It uses Anvil's public dev keys and throws everything away in `./anvil-test`.
+
 ## What's next
 
 - **Key generation across two machines**, so share 2 never touches the bot host, even at setup.
 - **2-of-3** (bot, co-signer, owner backup) as in the [design](design.md).
-- A testnet run: sign and broadcast a Sepolia transaction from a threshold address.

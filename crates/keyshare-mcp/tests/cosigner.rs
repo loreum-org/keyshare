@@ -179,10 +179,11 @@ async fn wiping_the_bot_server_does_not_reset_the_cosigner_total() {
     let co = start_cosigner(&dir.path().join("co"), co_share, &config.server.policy).await;
     let config = Config::load(&rewrite_url(&bot_dir, &co.url)).unwrap();
     let exec = keyshare_mcp::build(&config, env).await.unwrap();
-    sign(&exec, "a", send(200, 0)).await.unwrap();
+    // $199 plus gas: just under the $200 per-send cap.
+    sign(&exec, "a", send(199, 0)).await.unwrap();
     drop(exec);
 
-    // The host starts over with an empty state folder. Its own total is $0; the co-signer's is $200.
+    // The host starts over with an empty state folder. Its own total is $0; the co-signer's is $199.
     let mut table: toml::Table =
         toml::from_str(&std::fs::read_to_string(bot_dir.join("keyshare.toml")).unwrap()).unwrap();
     let fresh = bot_dir.join("state-b").display().to_string();

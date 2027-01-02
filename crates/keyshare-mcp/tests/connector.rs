@@ -384,7 +384,8 @@ async fn sends_usdc_end_to_end() {
     let args = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "150"});
     let out = call(&f.app, s.as_deref(), "send", args).await;
     assert_ne!(out["isError"], json!(true), "{out}");
-    assert_eq!(out["structuredContent"]["outflow_usd"], "150.000000");
+    // $150 plus the most gas it can pay: 72,000 gas at 2 gwei is 0.000144 ETH, $0.36 at $2500.
+    assert_eq!(out["structuredContent"]["outflow_usd"], "150.360000");
 
     let raw = f.sent.lock().unwrap()[0].clone();
     let envelope = TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
@@ -421,12 +422,18 @@ async fn caps_hold_across_sends() {
     let s = session(&f.app).await;
     let over = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "200.01"});
     assert_eq!(code(&call(&f.app, s.as_deref(), "send", over).await), "PER_TX_CAP_EXCEEDED");
-    // Exactly the cap plus gas is over the cap: gas counts.
+    // Exactly the cap plus gas is over the cap: gas counts, in a dry run too.
     let exact = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "200"});
+    let dry = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "200", "dry_run": true});
+    assert_eq!(code(&call(&f.app, s.as_deref(), "send", dry).await), "PER_TX_CAP_EXCEEDED");
     assert_eq!(code(&call(&f.app, s.as_deref(), "send", exact).await), "PER_TX_CAP_EXCEEDED");
     for _ in 0..2 {
         let ok = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "199"});
-        assert_ne!(call(&f.app, s.as_deref(), "send", ok).await["isError"], json!(true));
+        let out = call(&f.app, s.as_deref(), "send", ok).await;
+        assert_ne!(out["isError"], json!(true), "{out}");
+        // The reported amount is the one counted: the transfer plus its most gas.
+        let counted: f64 = out["structuredContent"]["outflow_usd"].as_str().unwrap().parse().unwrap();
+        assert!(counted > 199.0 && counted < 200.0, "{out}");
     }
     let last = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "101"});
     assert_eq!(code(&call(&f.app, s.as_deref(), "send", last).await), "CAP_EXCEEDED");
