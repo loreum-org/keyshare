@@ -10,7 +10,7 @@ use alloy::consensus::TxEip1559;
 use alloy::primitives::{Address, B256, Signature};
 use keyshare_core::approval::{self, Decision};
 use keyshare_core::audit::AuditEvent;
-use keyshare_core::policy::{TypedDataRule, Verdict};
+use keyshare_core::policy::{TypedDataRule, TypedDataValue, Verdict};
 use keyshare_core::price::{MICROS_PER_USD, PriceEntry, UsdMicros};
 use keyshare_core::{Action, Refusal, RefusalCode, Signer, Wallet};
 use keyshare_module::{Grant, ModuleView, authorize_typed};
@@ -731,6 +731,7 @@ fn hyperliquid_grant() -> Grant {
             name: Some("Exchange".into()),
             chain_id: Some(1337),
             chainless: false,
+            value: TypedDataValue::None,
         }],
     }
 }

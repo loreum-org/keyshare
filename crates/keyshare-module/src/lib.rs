@@ -169,6 +169,7 @@ mod tests {
     use alloy::primitives::{Bytes, FixedBytes, U256, address};
     use alloy::sol;
     use alloy::sol_types::SolCall;
+    use keyshare_core::policy::TypedDataValue;
     use keyshare_core::policy::{ContractRule, RecipientRule};
     use keyshare_core::price::{PriceEntry, PriceTable};
 
@@ -233,6 +234,7 @@ mod tests {
                 name: Some("Exchange".into()),
                 chain_id: Some(1337),
                 chainless: false,
+                value: TypedDataValue::None,
             }],
         }
     }
@@ -316,6 +318,7 @@ mod tests {
             name: Some("HyperliquidSignTransaction".into()),
             chain_id: None,
             chainless: true,
+            value: TypedDataValue::None,
         });
         let err = authorize(&policy(), &wide, &Intent::TypedData(data), 0, &prices()).unwrap_err();
         assert_eq!(err.code, RefusalCode::DeniedPrimitive);

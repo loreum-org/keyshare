@@ -41,6 +41,7 @@ fn policy(per_tx: u64, daily: u64) -> PlainPolicy {
         [[typed_data_allow]]
         primary_type = "Order"
         verifying_contract = "{EXCHANGE}"
+        value = "none"
         "#
     ))
     .unwrap()
