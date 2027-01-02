@@ -67,6 +67,12 @@ if [ -n "${KEYSHARE_COSIGNER_TOML:-}" ]; then
   fi
   unset KEYSHARE_COSIGNER_SHARE
   printf '%s\n' "$KEYSHARE_COSIGNER_TOML" > /tmp/cosigner.toml
+  # Two-machine key generation: with KEYSHARE_COSIGNER_KEYGEN=1 and no share on the volume yet,
+  # wait for the bot server's `threshold-keygen <config> <bot>`, write share 2 to the volume, then
+  # serve. The share never exists anywhere else.
+  if [ "${KEYSHARE_COSIGNER_KEYGEN:-}" = 1 ] && [ ! -f /data/cosigner.share.json ]; then
+    keyshare-mcp cosigner-keygen /tmp/cosigner.toml
+  fi
   exec keyshare-mcp cosigner-serve /tmp/cosigner.toml
 fi
 

@@ -135,62 +135,347 @@ fn received<T: Clone>(all: &[Vec<T>], to: PartyIndex, receiver: impl Fn(&T) -> P
 }
 
 /// Runs 2-of-2 key generation with both parties in this process and returns
-/// `(bot share, co-signer share)`. Run it where the co-signer share can be moved off the host
-/// right away, or run the two parties on two machines over a transport (not built yet).
+/// `(bot share, co-signer share)`. It runs the same rounds as two-machine key generation
+/// ([`BotKeygen`] and [`CosignerKeygen`]) with no network in between. Prefer generating on two
+/// machines; if you use this, move the co-signer share off the host right away.
 pub fn generate_2of2() -> Result<(KeyShare, KeyShare), ThresholdError> {
-    let params = Parameters { threshold: 2, share_count: 2 };
-    let session_id = B256::random().to_vec();
-    let mut sessions: Vec<DkgSession<Secp256k1>> =
-        (1..=2).map(|i| DkgSession::new(params.clone(), index(i), session_id.clone())).collect();
-    let round1: Vec<Vec<k256::Scalar>> = sessions.iter().map(|s| s.phase1()).collect();
-    let mut fragments: Vec<Vec<k256::Scalar>> = vec![Vec::new(); 2];
-    for row in round1 {
-        for (j, f) in row.into_iter().enumerate() {
-            fragments[j].push(f);
+    let (mut bot, hello) = BotKeygen::start();
+    let (mut co, reply1) = CosignerKeygen::hello(hello)?;
+    let round2 = bot.round2(reply1)?;
+    let reply2 = co.round2(round2)?;
+    let round3 = bot.round3(reply2)?;
+    let (co_share, reply3) = co.finish(round3)?;
+    let bot_share = bot.finish(reply3)?;
+    Ok((bot_share, co_share))
+}
+
+// Two-machine key generation.
+//
+// The bot (party 1) drives three round trips to the co-signer (party 2):
+//
+// 1. `KeygenHello`: session id and the bot's secret polynomial fragment for the co-signer.
+//    The co-signer answers with its fragment for the bot and its round-2 messages, of which
+//    the DLog proof is only a commitment.
+// 2. `KeygenRound2`: the bot's round-2 messages. The co-signer answers with its round-3
+//    messages (reveals of the zero-share seeds, and the multiplication setup).
+// 3. `KeygenRound3`: the bot's round-3 messages and its opened proof. The co-signer finishes,
+//    and answers with its opened proof and the address. The bot finishes and checks it got
+//    the same address.
+//
+// Each party sends a round's messages only after it has the other's messages for the round
+// before, so nothing is opened before both sides have committed to it. Fragments are secret:
+// the transport must be encrypted (the connector requires https off loopback).
+
+type Proof = dkls23::utilities::proofs::DLogProof<Secp256k1>;
+type Commitment = dkls23::utilities::hashes::HashOutput;
+
+/// Bot to co-signer, round 1.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeygenHello {
+    session_id: B256,
+    fragment: k256::Scalar,
+}
+
+/// Co-signer to bot, round 1.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeygenReply1 {
+    fragment: k256::Scalar,
+    commitment: Commitment,
+    zero: Vec<TransmitInitZeroSharePhase2to4>,
+    bip: BroadcastDerivationPhase2to4,
+}
+
+/// Bot to co-signer, round 2.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeygenRound2 {
+    session_id: B256,
+    commitment: Commitment,
+    zero: Vec<TransmitInitZeroSharePhase2to4>,
+    bip: BroadcastDerivationPhase2to4,
+}
+
+/// Co-signer to bot, round 2.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeygenReply2 {
+    zero: Vec<TransmitInitZeroSharePhase3to4>,
+    mul: Vec<TransmitInitMulPhase3to4<Secp256k1>>,
+    bip: BroadcastDerivationPhase3to4,
+}
+
+/// Bot to co-signer, round 3.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeygenRound3 {
+    session_id: B256,
+    proof: Proof,
+    zero: Vec<TransmitInitZeroSharePhase3to4>,
+    mul: Vec<TransmitInitMulPhase3to4<Secp256k1>>,
+    bip: BroadcastDerivationPhase3to4,
+}
+
+/// Co-signer to bot, round 3.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeygenReply3 {
+    proof: Proof,
+    address: Address,
+}
+
+impl KeygenHello {
+    pub fn session_id(&self) -> B256 {
+        self.session_id
+    }
+}
+impl KeygenRound2 {
+    pub fn session_id(&self) -> B256 {
+        self.session_id
+    }
+}
+impl KeygenRound3 {
+    pub fn session_id(&self) -> B256 {
+        self.session_id
+    }
+}
+impl KeygenReply3 {
+    /// The address the co-signer derived.
+    pub fn address(&self) -> Address {
+        self.address
+    }
+}
+
+/// What one party has collected by round 4.
+struct Collected {
+    commitments: BTreeMap<PartyIndex, Commitment>,
+    proofs: BTreeMap<PartyIndex, Proof>,
+    zero2: Vec<TransmitInitZeroSharePhase2to4>,
+    zero3: Vec<TransmitInitZeroSharePhase3to4>,
+    mul3: Vec<TransmitInitMulPhase3to4<Secp256k1>>,
+    bip2: BTreeMap<PartyIndex, BroadcastDerivationPhase2to4>,
+    bip3: BTreeMap<PartyIndex, BroadcastDerivationPhase3to4>,
+}
+
+impl Collected {
+    fn new() -> Self {
+        Self {
+            commitments: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            zero2: Vec::new(),
+            zero3: Vec::new(),
+            mul3: Vec::new(),
+            bip2: BTreeMap::new(),
+            bip3: BTreeMap::new(),
         }
     }
-    let dkg = |a: Abort| ThresholdError::Dkg(abort_text(&a));
-    let mut proofs: Vec<ProofCommitment<Secp256k1>> = Vec::new();
-    let mut zero2: Vec<Vec<TransmitInitZeroSharePhase2to4>> = Vec::new();
-    let mut bip2: BTreeMap<PartyIndex, BroadcastDerivationPhase2to4> = BTreeMap::new();
-    for (i, s) in sessions.iter_mut().enumerate() {
-        let (p, z, b) = s.phase2(&fragments[i]).map_err(dkg)?;
-        proofs.push(p);
-        zero2.push(z);
-        bip2.insert(index(i as u8 + 1), b);
+}
+
+fn dkg_err(a: Abort) -> ThresholdError {
+    ThresholdError::Dkg(abort_text(&a))
+}
+
+fn params_2of2() -> Parameters {
+    Parameters { threshold: 2, share_count: 2 }
+}
+
+/// One party's key generation, whichever side it is on.
+struct KeygenParty {
+    me: PartyIndex,
+    session_id: B256,
+    session: Option<DkgSession<Secp256k1>>,
+    /// This party's fragments, indexed by receiver (0 is party 1).
+    fragments: Vec<k256::Scalar>,
+    /// Own proof, held back until the round where it is opened.
+    own_proof: Option<Proof>,
+    got: Collected,
+}
+
+impl KeygenParty {
+    fn new(me: u8, session_id: B256) -> Self {
+        let session = DkgSession::new(params_2of2(), index(me), session_id.to_vec());
+        let fragments = session.phase1();
+        Self { me: index(me), session_id, session: Some(session), fragments, own_proof: None, got: Collected::new() }
     }
-    let mut zero3: Vec<Vec<TransmitInitZeroSharePhase3to4>> = Vec::new();
-    let mut mul3: Vec<Vec<TransmitInitMulPhase3to4<Secp256k1>>> = Vec::new();
-    let mut bip3: BTreeMap<PartyIndex, BroadcastDerivationPhase3to4> = BTreeMap::new();
-    for (i, s) in sessions.iter_mut().enumerate() {
-        let (z, m, b) = s.phase3().map_err(dkg)?;
-        zero3.push(z);
-        mul3.push(m);
-        bip3.insert(index(i as u8 + 1), b);
+
+    fn other(&self) -> PartyIndex {
+        index(if self.me.as_u8() == 1 { 2 } else { 1 })
     }
-    let mut shares = Vec::new();
-    for (i, s) in sessions.into_iter().enumerate() {
-        let me = index(i as u8 + 1);
-        let (party, _) = s
-            .phase4(
-                &proofs,
-                &received(&zero2, me, |m| m.parties.receiver),
-                &received(&zero3, me, |m| m.parties.receiver),
-                &received(&mul3, me, |m| m.parties.receiver),
-                &bip2,
-                &bip3,
-                |_| String::new(),
-            )
-            .map_err(dkg)?;
+
+    fn fragment_for_other(&self) -> k256::Scalar {
+        self.fragments[usize::from(self.other().as_u8() - 1)]
+    }
+
+    fn session(&mut self) -> Result<&mut DkgSession<Secp256k1>, ThresholdError> {
+        self.session.as_mut().ok_or_else(|| ThresholdError::Dkg("key generation already finished".into()))
+    }
+
+    /// Round 2 given the other party's fragment. Returns this party's commitment and messages.
+    fn phase2(
+        &mut self,
+        theirs: k256::Scalar,
+    ) -> Result<(Commitment, Vec<TransmitInitZeroSharePhase2to4>, BroadcastDerivationPhase2to4), ThresholdError> {
+        let mine = self.fragments[usize::from(self.me.as_u8() - 1)];
+        let (pc, zero, bip) = self.session()?.phase2(&[mine, theirs]).map_err(dkg_err)?;
+        self.got.commitments.insert(self.me, pc.commitment);
+        self.got.bip2.insert(self.me, bip.clone());
+        self.own_proof = Some(pc.proof);
+        Ok((pc.commitment, zero, bip))
+    }
+
+    fn take_round2(
+        &mut self,
+        commitment: Commitment,
+        zero: Vec<TransmitInitZeroSharePhase2to4>,
+        bip: BroadcastDerivationPhase2to4,
+    ) {
+        let other = self.other();
+        self.got.commitments.insert(other, commitment);
+        self.got.zero2 = zero;
+        self.got.bip2.insert(other, bip);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn phase3(
+        &mut self,
+    ) -> Result<
+        (Vec<TransmitInitZeroSharePhase3to4>, Vec<TransmitInitMulPhase3to4<Secp256k1>>, BroadcastDerivationPhase3to4),
+        ThresholdError,
+    > {
+        let me = self.me;
+        let (zero, mul, bip) = self.session()?.phase3().map_err(dkg_err)?;
+        self.got.bip3.insert(me, bip.clone());
+        Ok((zero, mul, bip))
+    }
+
+    fn take_round3(
+        &mut self,
+        zero: Vec<TransmitInitZeroSharePhase3to4>,
+        mul: Vec<TransmitInitMulPhase3to4<Secp256k1>>,
+        bip: BroadcastDerivationPhase3to4,
+    ) {
+        let other = self.other();
+        self.got.zero3 = zero;
+        self.got.mul3 = mul;
+        self.got.bip3.insert(other, bip);
+    }
+
+    fn own_proof(&self) -> Result<Proof, ThresholdError> {
+        self.own_proof.clone().ok_or_else(|| ThresholdError::Dkg("round 2 has not run".into()))
+    }
+
+    /// Round 4 given the other party's opened proof.
+    fn finish(mut self, theirs: Proof) -> Result<KeyShare, ThresholdError> {
+        let other = self.other();
+        let own = self.own_proof()?;
+        self.got.proofs.insert(self.me, own);
+        self.got.proofs.insert(other, theirs);
+        let mut proofs = Vec::new();
+        for (i, proof) in std::mem::take(&mut self.got.proofs) {
+            let commitment = *self
+                .got
+                .commitments
+                .get(&i)
+                .ok_or_else(|| ThresholdError::Dkg(format!("no commitment from party {}", i.as_u8())))?;
+            proofs.push(ProofCommitment { index: i, proof, commitment });
+        }
+        let me = self.me;
+        let zero2 = received(&[std::mem::take(&mut self.got.zero2)], me, |m| m.parties.receiver);
+        let zero3 = received(&[std::mem::take(&mut self.got.zero3)], me, |m| m.parties.receiver);
+        let mul3 = received(&[std::mem::take(&mut self.got.mul3)], me, |m| m.parties.receiver);
+        if zero2.len() != 1 || zero3.len() != 1 || mul3.len() != 1 {
+            return Err(ThresholdError::Dkg("the other party sent the wrong messages for this party".into()));
+        }
+        let session =
+            self.session.take().ok_or_else(|| ThresholdError::Dkg("key generation already finished".into()))?;
+        let (party, _) = session
+            .phase4(&proofs, &zero2, &zero3, &mul3, &self.got.bip2, &self.got.bip3, |_| String::new())
+            .map_err(dkg_err)?;
         let address = address_of(&party)?;
-        shares.push(KeyShare { party, address });
+        Ok(KeyShare { party, address })
     }
-    let co = shares.pop().ok_or_else(|| ThresholdError::Dkg("no shares".into()))?;
-    let bot = shares.pop().ok_or_else(|| ThresholdError::Dkg("no shares".into()))?;
-    if bot.address != co.address {
-        return Err(ThresholdError::Dkg("the two shares derived different addresses".into()));
+}
+
+/// The bot's side (party 1) of two-machine key generation.
+pub struct BotKeygen {
+    party: KeygenParty,
+}
+
+impl BotKeygen {
+    /// Starts a new session and returns the first message for the co-signer.
+    pub fn start() -> (Self, KeygenHello) {
+        let party = KeygenParty::new(1, B256::random());
+        let hello = KeygenHello { session_id: party.session_id, fragment: party.fragment_for_other() };
+        (Self { party }, hello)
     }
-    Ok((bot, co))
+
+    pub fn round2(&mut self, reply: KeygenReply1) -> Result<KeygenRound2, ThresholdError> {
+        let (commitment, zero, bip) = self.party.phase2(reply.fragment)?;
+        self.party.take_round2(reply.commitment, reply.zero, reply.bip);
+        Ok(KeygenRound2 { session_id: self.party.session_id, commitment, zero, bip })
+    }
+
+    pub fn round3(&mut self, reply: KeygenReply2) -> Result<KeygenRound3, ThresholdError> {
+        let (zero, mul, bip) = self.party.phase3()?;
+        self.party.take_round3(reply.zero, reply.mul, reply.bip);
+        Ok(KeygenRound3 { session_id: self.party.session_id, proof: self.party.own_proof()?, zero, mul, bip })
+    }
+
+    /// Finishes and returns the bot's share, after checking the co-signer derived the same address.
+    pub fn finish(self, reply: KeygenReply3) -> Result<KeyShare, ThresholdError> {
+        let share = self.party.finish(reply.proof)?;
+        if share.address != reply.address {
+            return Err(ThresholdError::Dkg(format!(
+                "the co-signer derived {} but this side derived {}",
+                reply.address, share.address
+            )));
+        }
+        Ok(share)
+    }
+}
+
+/// The co-signer's side (party 2) of two-machine key generation.
+pub struct CosignerKeygen {
+    party: KeygenParty,
+}
+
+impl CosignerKeygen {
+    /// Answers the bot's first message.
+    pub fn hello(hello: KeygenHello) -> Result<(Self, KeygenReply1), ThresholdError> {
+        let mut party = KeygenParty::new(2, hello.session_id);
+        let fragment = party.fragment_for_other();
+        let (commitment, zero, bip) = party.phase2(hello.fragment)?;
+        Ok((Self { party }, KeygenReply1 { fragment, commitment, zero, bip }))
+    }
+
+    pub fn session_id(&self) -> B256 {
+        self.party.session_id
+    }
+
+    fn same_session(&self, id: B256) -> Result<(), ThresholdError> {
+        if id != self.party.session_id {
+            return Err(ThresholdError::Dkg("message is for a different key generation session".into()));
+        }
+        Ok(())
+    }
+
+    pub fn round2(&mut self, msg: KeygenRound2) -> Result<KeygenReply2, ThresholdError> {
+        self.same_session(msg.session_id)?;
+        if self.party.got.commitments.contains_key(&self.party.other()) {
+            return Err(ThresholdError::Dkg("round 2 already received".into()));
+        }
+        self.party.take_round2(msg.commitment, msg.zero, msg.bip);
+        let (zero, mul, bip) = self.party.phase3()?;
+        Ok(KeygenReply2 { zero, mul, bip })
+    }
+
+    /// Finishes and returns the co-signer's share and the last message for the bot.
+    pub fn finish(mut self, msg: KeygenRound3) -> Result<(KeyShare, KeygenReply3), ThresholdError> {
+        self.same_session(msg.session_id)?;
+        if !self.party.got.commitments.contains_key(&self.party.other()) {
+            return Err(ThresholdError::Dkg("round 3 before round 2".into()));
+        }
+        let proof = self.party.own_proof()?;
+        self.party.take_round3(msg.zero, msg.mul, msg.bip);
+        let share = self.party.finish(msg.proof)?;
+        let address = share.address;
+        Ok((share, KeygenReply3 { proof, address }))
+    }
 }
 
 /// Re-randomizes both shares without changing the address (a "complete" refresh, which also

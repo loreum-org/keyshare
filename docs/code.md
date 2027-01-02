@@ -45,7 +45,7 @@ The server bots talk to, and the command line.
 
 | File | What it does |
 |---|---|
-| `main.rs` | Command line: `serve`, `cosigner-serve`, `threshold-keygen`, `threshold-refresh`, `new-token`, `freeze`, `unfreeze`, `hl-approve-agent`, `policy-hash`, `policy-sign`, `policy-verify`, `policy-migrate`. |
+| `main.rs` | Command line: `serve`, `cosigner-serve`, `cosigner-keygen`, `threshold-keygen`, `threshold-refresh`, `new-token`, `freeze`, `unfreeze`, `hl-approve-agent`, `policy-hash`, `policy-sign`, `policy-verify`, `policy-migrate`. |
 | `lib.rs` | Builds the executor from config and signed policy, the policy reload loop, and the HTTP app: MCP at `/mcp`, owner endpoints, host check. |
 | `config.rs` | Reads and checks the TOML config. Bot keys come from environment variables. |
 | `policy.rs` | The signed policy file: loading and checking it, the `policy` tool summary, the audit verifier, and the migration from inline rules. |

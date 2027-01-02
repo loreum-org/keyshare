@@ -28,7 +28,8 @@ use keyshare_core::audit::{AuditEntry, AuditEvent, AuditLog};
 use keyshare_core::policy_file::{PolicyRef, VersionGate};
 use keyshare_core::{PlainPolicy, Refusal, RefusalCode};
 use keyshare_signer::threshold::{
-    Broadcast3to4, CoSignRequest, CoSignStarted, CoSigner, CoSignerPolicy, KeyShare, LocalCoSigner, Secp256k1,
+    BotKeygen, Broadcast3to4, CoSignRequest, CoSignStarted, CoSigner, CoSignerPolicy, CosignerKeygen, KeyShare,
+    KeygenHello, KeygenReply1, KeygenReply2, KeygenReply3, KeygenRound2, KeygenRound3, LocalCoSigner, Secp256k1,
     TransmitPhase2to3,
 };
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,11 @@ use crate::policy::{self, LoadedPolicy, PolicyError, PolicySet};
 
 /// How long the connector waits for one co-signer call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one key generation round may take, each side (the multiplication setup is slow
+/// in debug builds).
+const KEYGEN_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// A key generation session not finished within this long is dropped.
+const KEYGEN_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -270,16 +276,22 @@ fn refused(r: Refusal) -> Response {
     (StatusCode::FORBIDDEN, Json(r)).into_response()
 }
 
-async fn require_client(State(svc): State<Arc<CosignerService>>, req: Request, next: Next) -> Response {
-    let ok = req
-        .headers()
+fn bearer_matches(req: &Request, expected: B256) -> bool {
+    req.headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
-        .is_some_and(|t| token_hash(t) == svc.settings.client_token_sha256);
-    if !ok {
-        return (StatusCode::UNAUTHORIZED, "missing or unknown co-signer credential").into_response();
+        .is_some_and(|t| token_hash(t) == expected)
+}
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, "missing or unknown co-signer credential").into_response()
+}
+
+async fn require_client(State(svc): State<Arc<CosignerService>>, req: Request, next: Next) -> Response {
+    if !bearer_matches(&req, svc.settings.client_token_sha256) {
+        return unauthorized();
     }
     next.run(req).await
 }
@@ -333,6 +345,205 @@ pub fn spawn_reload(svc: Arc<CosignerService>) -> Option<tokio::task::JoinHandle
             }
         }
     }))
+}
+
+/// Key generation on the co-signer's machine (`keyshare-mcp cosigner-keygen`): answers one
+/// bot's three key generation rounds, writes share 2 to the configured `share` path, and is
+/// done. Share 2 never leaves this machine, and share 1 never reaches it.
+///
+/// One session at a time; a session idle past five minutes is dropped. It refuses to start if
+/// the share file already exists, so it can't replace a key that may hold funds.
+pub struct KeygenService {
+    share_path: PathBuf,
+    token_sha256: B256,
+    session: Mutex<Option<(CosignerKeygen, std::time::Instant)>>,
+    done: tokio::sync::watch::Sender<Option<Address>>,
+}
+
+/// A key generation call that failed: 400 for a bad message, 409 while another session runs.
+fn keygen_error(status: StatusCode, why: impl std::fmt::Display) -> Box<Response> {
+    Box::new((status, why.to_string()).into_response())
+}
+
+impl KeygenService {
+    pub fn open(settings: &CosignerSettings) -> Result<Self, String> {
+        if settings.share.exists() {
+            return Err(format!(
+                "{} already exists; key generation never replaces a share. Move it away only if its address holds nothing",
+                settings.share.display()
+            ));
+        }
+        if let Some(dir) = settings.share.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let (done, _) = tokio::sync::watch::channel(None);
+        Ok(Self {
+            share_path: settings.share.clone(),
+            token_sha256: settings.client_token_sha256,
+            session: Mutex::new(None),
+            done,
+        })
+    }
+
+    /// Resolves with the new address once key generation has finished and the share is saved.
+    pub async fn finished(&self) -> Address {
+        let mut rx = self.done.subscribe();
+        loop {
+            if let Some(a) = *rx.borrow_and_update() {
+                return a;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    fn hello(&self, msg: KeygenHello) -> Result<KeygenReply1, Box<Response>> {
+        if self.done.borrow().is_some() {
+            return Err(keygen_error(StatusCode::CONFLICT, "key generation already finished"));
+        }
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, started)) = slot.as_ref()
+            && started.elapsed() < KEYGEN_TTL
+        {
+            return Err(keygen_error(
+                StatusCode::CONFLICT,
+                "another key generation is running; try again in 5 minutes",
+            ));
+        }
+        let (co, reply) = CosignerKeygen::hello(msg).map_err(|e| keygen_error(StatusCode::BAD_REQUEST, e))?;
+        *slot = Some((co, std::time::Instant::now()));
+        Ok(reply)
+    }
+
+    fn with_session<T>(
+        &self,
+        id: B256,
+        f: impl FnOnce(&mut Option<(CosignerKeygen, std::time::Instant)>) -> Result<T, Box<Response>>,
+    ) -> Result<T, Box<Response>> {
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some((co, started)) if co.session_id() == id && started.elapsed() < KEYGEN_TTL => f(&mut slot),
+            _ => {
+                Err(keygen_error(StatusCode::BAD_REQUEST, "no such key generation session (expired or never started)"))
+            }
+        }
+    }
+
+    fn round2(&self, msg: KeygenRound2) -> Result<KeygenReply2, Box<Response>> {
+        self.with_session(msg.session_id(), |slot| {
+            let (co, _) = slot.as_mut().ok_or_else(|| keygen_error(StatusCode::BAD_REQUEST, "no session"))?;
+            co.round2(msg).map_err(|e| keygen_error(StatusCode::BAD_REQUEST, e))
+        })
+    }
+
+    fn finish(&self, msg: KeygenRound3) -> Result<KeygenReply3, Box<Response>> {
+        self.with_session(msg.session_id(), |slot| {
+            // A failed last round ends the session: the bot starts over.
+            let (co, _) = slot.take().ok_or_else(|| keygen_error(StatusCode::BAD_REQUEST, "no session"))?;
+            let (share, reply) = co.finish(msg).map_err(|e| keygen_error(StatusCode::BAD_REQUEST, e))?;
+            share.save_new(&self.share_path).map_err(|e| keygen_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            self.done.send_replace(Some(share.address()));
+            Ok(reply)
+        })
+    }
+}
+
+async fn require_keygen_client(State(svc): State<Arc<KeygenService>>, req: Request, next: Next) -> Response {
+    if !bearer_matches(&req, svc.token_sha256) {
+        return unauthorized();
+    }
+    next.run(req).await
+}
+
+async fn run_keygen<T: Serialize + Send + 'static>(
+    svc: Arc<KeygenService>,
+    f: impl FnOnce(&KeygenService) -> Result<T, Box<Response>> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(move || f(&svc)).await {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(resp)) => *resp,
+        Err(e) => *keygen_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// The key generation HTTP app: `POST /v1/keygen/hello`, `/v1/keygen/round2` and
+/// `/v1/keygen/finish`, behind the same bearer token as the co-signer service.
+pub fn keygen_app(svc: Arc<KeygenService>) -> Router {
+    let v1 = Router::new()
+        .route(
+            "/v1/keygen/hello",
+            post(|State(s): State<Arc<KeygenService>>, Json(m): Json<KeygenHello>| run_keygen(s, move |s| s.hello(m))),
+        )
+        .route(
+            "/v1/keygen/round2",
+            post(|State(s): State<Arc<KeygenService>>, Json(m): Json<KeygenRound2>| {
+                run_keygen(s, move |s| s.round2(m))
+            }),
+        )
+        .route(
+            "/v1/keygen/finish",
+            post(|State(s): State<Arc<KeygenService>>, Json(m): Json<KeygenRound3>| {
+                run_keygen(s, move |s| s.finish(m))
+            }),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(svc.clone(), require_keygen_client));
+    Router::new().route("/health", get(|| async { "ok" })).merge(v1).with_state(svc)
+}
+
+/// The bot's side of two-machine key generation: runs the three rounds against a co-signer
+/// running `cosigner-keygen` and returns share 1. The caller saves it.
+pub async fn remote_keygen(url: &str, token: &str) -> Result<KeyShare, String> {
+    let mut base = check_url(url)?;
+    if !base.path().ends_with('/') {
+        base.set_path(&format!("{}/", base.path()));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(KEYGEN_CALL_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
+    async fn post<B: Serialize, T: for<'de> Deserialize<'de>>(
+        client: &reqwest::Client,
+        base: &reqwest::Url,
+        token: &str,
+        path: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        let url = base.join(path).map_err(|e| e.to_string())?;
+        let resp = client
+            .post(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("co-signer unreachable: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("co-signer said {status}: {}", text.trim()));
+        }
+        resp.json::<T>().await.map_err(|e| format!("co-signer reply: {e}"))
+    }
+    let (bot, hello) = BotKeygen::start();
+    let bot = Arc::new(Mutex::new(Some(bot)));
+    let r1: KeygenReply1 = post(&client, &base, token, "v1/keygen/hello", &hello).await?;
+    let b = bot.clone();
+    let round2 = tokio::task::spawn_blocking(move || {
+        b.lock().unwrap_or_else(|e| e.into_inner()).as_mut().ok_or("no session")?.round2(r1).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let r2: KeygenReply2 = post(&client, &base, token, "v1/keygen/round2", &round2).await?;
+    let b = bot.clone();
+    let round3 = tokio::task::spawn_blocking(move || {
+        b.lock().unwrap_or_else(|e| e.into_inner()).as_mut().ok_or("no session")?.round3(r2).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let r3: KeygenReply3 = post(&client, &base, token, "v1/keygen/finish", &round3).await?;
+    let b = bot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("no session")?;
+    tokio::task::spawn_blocking(move || b.finish(r3).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())?
 }
 
 /// Refuses a co-signer URL that would send signing traffic in the clear to another machine.
