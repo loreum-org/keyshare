@@ -29,6 +29,9 @@ const USDC: &str = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238";
 const OWNER: &str = "0x1111111111111111111111111111111111111111";
 const ATTACKER: &str = "0x2222222222222222222222222222222222222222";
 const REVERTER: &str = "0x3333333333333333333333333333333333333333";
+const GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000F";
+/// What the mock's fee oracle says the L1 data fee could reach: 0.0001 ETH, $0.25 at $2500.
+const ORACLE_L1_FEE: u64 = 100_000_000_000_000;
 
 struct Fixture {
     app: Router,
@@ -59,6 +62,9 @@ async fn mock_rpc(sent: Arc<Mutex<Vec<Bytes>>>) -> String {
                 "eth_gasPrice" => json!("0x3b9aca00"),
                 "eth_maxPriorityFeePerGas" => json!("0x5f5e100"),
                 "eth_getBalance" => json!("0xde0b6b3a7640000"),
+                "eth_call" if p[0]["to"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(GAS_PRICE_ORACLE)) => {
+                    json!(word(ORACLE_L1_FEE))
+                }
                 "eth_call" if input.starts_with("0x313ce567") => json!(word(6)),
                 "eth_call" if input.starts_with("0x70a08231") => json!(word(250_000_000)),
                 "eth_sendRawTransaction" => {
@@ -88,6 +94,11 @@ async fn fixture() -> Fixture {
 }
 
 async fn fixture_with(hold_secs: u64, allowed_hosts: &[&str]) -> Fixture {
+    fixture_full(hold_secs, allowed_hosts, "", "").await
+}
+
+/// `chain_extra` goes into the Sepolia `[[chains]]` entry, `policy_extra` into filltape's policy.
+async fn fixture_full(hold_secs: u64, allowed_hosts: &[&str], chain_extra: &str, policy_extra: &str) -> Fixture {
     let sent = Arc::new(Mutex::new(Vec::new()));
     let rpc_url = mock_rpc(sent.clone()).await;
     let dir = tempfile::tempdir().unwrap();
@@ -102,6 +113,7 @@ async fn fixture_with(hold_secs: u64, allowed_hosts: &[&str]) -> Fixture {
         [[chains]]
         id = 11155111
         rpc_url = "{rpc_url}"
+        {chain_extra}
 
         [[prices]]
         chain_id = 11155111
@@ -122,6 +134,7 @@ async fn fixture_with(hold_secs: u64, allowed_hosts: &[&str]) -> Fixture {
         per_tx_cap_usd = 200
         daily_cap_usd = 500
         recipients_allow = ["{OWNER}"]
+        {policy_extra}
 
         [[bots.filltape.policy.contracts_allow]]
         addr = "{USDC}"
@@ -401,6 +414,37 @@ async fn sends_usdc_end_to_end() {
     let hash = out["structuredContent"]["tx_hash"].clone();
     let status = call(&f.app, s.as_deref(), "tx_status", json!({"chain_id": 11155111, "tx_hash": hash})).await;
     assert_eq!(status["structuredContent"]["state"], "confirmed");
+}
+
+#[tokio::test]
+async fn l1_data_fee_counts_at_the_policy_limit() {
+    let send = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "150"});
+    let dry = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "150", "dry_run": true});
+
+    // The limit covers what the chain's oracle says the fee could reach, so the send goes
+    // through and counts the fee at the limit, on top of gas.
+    let limit = "l1_data_fee = [{ chain_id = 11155111, max_wei_per_byte = 1_000_000_000_000 }]";
+    let f = fixture_full(DEFAULT_HOLD_SECS, &[], "op_stack = true", limit).await;
+    let s = session(&f.app).await;
+    let out = call(&f.app, s.as_deref(), "send", send.clone()).await;
+    assert_ne!(out["isError"], json!(true), "{out}");
+    let counted: f64 = out["structuredContent"]["outflow_usd"].as_str().unwrap().parse().unwrap();
+    assert!((150.36 + 0.25..151.0).contains(&counted), "{out}");
+    assert_eq!(f.sent.lock().unwrap().len(), 1);
+
+    // The oracle's bound is over the limit: refused, dry runs too, nothing signed.
+    let low = "l1_data_fee = [{ chain_id = 11155111, max_wei_per_byte = 100_000_000_000 }]";
+    let f = fixture_full(DEFAULT_HOLD_SECS, &[], "op_stack = true", low).await;
+    let s = session(&f.app).await;
+    assert_eq!(code(&call(&f.app, s.as_deref(), "send", dry.clone()).await), "L1_FEE_TOO_HIGH");
+    assert_eq!(code(&call(&f.app, s.as_deref(), "send", send.clone()).await), "L1_FEE_TOO_HIGH");
+    assert!(f.sent.lock().unwrap().is_empty());
+
+    // An OP Stack chain with no limit in the policy is refused.
+    let f = fixture_full(DEFAULT_HOLD_SECS, &[], "op_stack = true", "").await;
+    let s = session(&f.app).await;
+    assert_eq!(code(&call(&f.app, s.as_deref(), "send", send).await), "L1_FEE_TOO_HIGH");
+    assert!(f.sent.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

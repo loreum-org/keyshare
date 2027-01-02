@@ -19,7 +19,11 @@ pub use keyshare_uniswap::UniswapV3;
 sol! {
     function decimals() returns (uint8);
     function balanceOf(address owner) returns (uint256);
+    function getL1FeeUpperBound(uint256 unsignedTxSize) returns (uint256);
 }
+
+/// The OP Stack `GasPriceOracle` predeploy, the same address on every OP Stack chain.
+pub const GAS_PRICE_ORACLE: Address = alloy::primitives::address!("420000000000000000000000000000000000000F");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,11 +32,16 @@ pub struct ChainConfig {
     pub rpc_url: String,
     /// Uniswap v3 contracts for the `swap` tool. Without them `swap` refuses this chain.
     pub uniswap_v3: Option<UniswapV3>,
+    /// An OP Stack L2 (Base, Optimism, ...) that charges an L1 data fee on top of gas. Sends on
+    /// it are refused unless the bot's policy sets `l1_data_fee` for this chain.
+    #[serde(default)]
+    pub op_stack: bool,
 }
 
 pub struct Chains {
     providers: HashMap<u64, RootProvider>,
     uniswap: HashMap<u64, UniswapV3>,
+    op_stack: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,15 +72,22 @@ pub fn rpc_bad(why: impl std::fmt::Display) -> Refusal {
 
 impl Chains {
     pub fn new(configs: &[ChainConfig]) -> Result<Self, String> {
-        let (mut providers, mut uniswap) = (HashMap::new(), HashMap::new());
+        let (mut providers, mut uniswap, mut op_stack) = (HashMap::new(), HashMap::new(), Vec::new());
         for c in configs {
+            if c.op_stack {
+                op_stack.push(c.id);
+            }
             let url = c.rpc_url.parse().map_err(|e| format!("chain {}: bad rpc_url: {e}", c.id))?;
             providers.insert(c.id, RootProvider::new_http(url));
             if let Some(u) = &c.uniswap_v3 {
                 uniswap.insert(c.id, u.clone());
             }
         }
-        Ok(Self { providers, uniswap })
+        Ok(Self { providers, uniswap, op_stack })
+    }
+
+    pub fn is_op_stack(&self, chain_id: u64) -> bool {
+        self.op_stack.contains(&chain_id)
     }
 
     pub fn ids(&self) -> Vec<u64> {
@@ -146,6 +162,17 @@ pub async fn fill_and_simulate(p: &RootProvider, from: Address, tx: &mut TxEip15
     Ok(Simulation { ok: true, gas, revert: None })
 }
 
+/// The chain's own upper bound on the L1 data fee of `tx` right now, from the OP Stack fee oracle.
+pub async fn l1_fee_upper_bound(p: &RootProvider, tx: &TxEip1559) -> Result<U256, Refusal> {
+    use alloy::consensus::SignableTransaction;
+    let size = U256::from(tx.encoded_for_signing().len());
+    let req = TransactionRequest::default()
+        .with_to(GAS_PRICE_ORACLE)
+        .with_input(getL1FeeUpperBoundCall { unsignedTxSize: size }.abi_encode());
+    let out = p.call(req).await.map_err(rpc_err)?;
+    getL1FeeUpperBoundCall::abi_decode_returns(&out).map_err(|e| rpc_bad(format!("L1 fee oracle: {e}")))
+}
+
 pub async fn broadcast(p: &RootProvider, raw: &Bytes) -> Result<B256, Refusal> {
     Ok(*p.send_raw_transaction(raw).await.map_err(rpc_err)?.tx_hash())
 }
@@ -183,6 +210,7 @@ mod tests {
             id: 1,
             rpc_url: "http://127.0.0.1:9/v2/SECRET_API_KEY".into(),
             uniswap_v3: None,
+            op_stack: false,
         }])
         .expect("chains");
         let p = chains.get(1).expect("provider");

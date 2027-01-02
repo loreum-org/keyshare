@@ -38,6 +38,7 @@ One entry per chain the server can reach.
 | `id` | yes | Chain id, e.g. `11155111` for Sepolia. |
 | `rpc_url` | yes | RPC endpoint. It may contain an API key; Keyshare never shows it to bots. |
 | `uniswap_v3` | no | Uniswap contracts for the `swap` tool. Without them, `swap` refuses this chain. |
+| `op_stack` | no | Set `true` for an OP Stack L2 such as Base or Optimism, which charges an L1 data fee on top of gas. Sends on it are then refused unless the bot's policy sets `l1_data_fee` for the chain. Default `false`. |
 
 `[chains.uniswap_v3]`:
 
@@ -97,6 +98,7 @@ The bot's spending rules. [Policy](policy.md) explains how each is applied.
 | `require_admin_cosign_above_usd` | no | Requests above this amount need the owner's approval even inside the caps. |
 | `max_slippage_bps` | no | Most a swap may give up below its quote, in basis points. Default 100 (1%). |
 | `max_price_deviation_bps` | no | How far a swap's guaranteed output may fall below the input's value at configured prices. Default 500 (5%). |
+| `l1_data_fee` | no | For OP Stack L2s: the most the L1 data fee may cost per byte of the transaction, as `[{ chain_id = 8453, max_wei_per_byte = 10_000_000_000 }]`. The caps count the fee at this limit, and a send is refused while the chain's own fee bound is higher. See [Policy](policy.md). |
 
 `[[bots.<name>.core.contracts_allow]]`:
 

@@ -54,6 +54,7 @@ A rule with no `chains`, or an empty list, applies to every chain in the bot's `
 - ERC-20 amounts in decoded `transfer` and `approve` calls.
 - For swaps, the larger of the native value sent and the token amount the router can pull.
 - **Gas**, at the most the transaction can pay: `gas_limit × max_fee_per_gas`, priced at the chain's native price. The real fee is usually lower, but the cap counts the worst case, so a bot can't drain the wallet through fees. A send of exactly the per-transaction cap is refused, because its gas takes it over.
+- **The L1 data fee**, on OP Stack L2s such as Base. These chains charge a fee for posting the transaction to Ethereum, outside `gas_limit × max_fee_per_gas`. For a chain listed in the bot's `l1_data_fee`, the caps count `(transaction bytes + 68) × max_wei_per_byte`. The bytes are the signed transaction's, so the co-signer counts the same amount without reaching the chain. Before signing, the server asks the chain's fee oracle for its upper bound on the fee and refuses with `L1_FEE_TOO_HIGH` while that is above the limit, so the amount counted always covers what the chain can charge. Mark the chain `op_stack = true` in the server config, and a bot with no limit for it is refused rather than left uncounted. Pick the limit with some room: when Ethereum fees spike above it, sends pause until they fall or you raise it.
 
 What the caps don't count yet:
 

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use alloy::consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy::dyn_abi::TypedData;
 use alloy::eips::Encodable2718;
-use alloy::primitives::{Address, B256, Bytes, Signature};
+use alloy::primitives::{Address, B256, Bytes, Signature, U256};
 use serde::Serialize;
 use serde_json::json;
 
@@ -130,6 +130,11 @@ impl Wallet {
 
     pub fn limits(&self, caller: &str) -> Result<crate::policy::Limits, Refusal> {
         Ok(self.account(caller)?.policy.limits())
+    }
+
+    /// The caller's policy limit on the L1 data fee of `tx`, if its chain has one.
+    pub fn max_l1_fee_wei(&self, caller: &str, tx: &TxEip1559) -> Result<Option<U256>, Refusal> {
+        Ok(self.account(caller)?.policy.max_l1_fee_wei(tx))
     }
 
     pub fn spent_24h(&self, caller: &str, now: u64) -> UsdMicros {

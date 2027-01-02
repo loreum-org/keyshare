@@ -143,7 +143,7 @@ Speed in a release build: key generation about 1 second, each signature about 10
 
 ## Trying it on a local chain
 
-`scripts/anvil-threshold-test.sh` runs the whole thing on [Anvil](https://getfoundry.sh) in about ten seconds, with nothing to fund by hand. It signs a policy (a $20 per-send cap, one allowed recipient), makes the key with `cosigner-keygen` and `threshold-keygen` (each side writes only its own share), and starts `cosigner-serve` and `serve` as two processes. Then it funds the threshold address and sends through the bot server as an AI client would. One $5 send lands, signed by both shares. Sends over the cap, exactly at the cap (gas takes it over) and to a stranger are refused. It checks the chain shows the transaction from the threshold address and prints `PASS`.
+`scripts/anvil-threshold-test.sh` runs the whole thing on [Anvil](https://getfoundry.sh) in about ten seconds, with nothing to fund by hand. It signs a policy (a $20 per-send cap, one allowed recipient), makes the key with `cosigner-keygen` and `threshold-keygen` (each side writes only its own share), and starts `cosigner-serve` and `serve` as two processes. Then it funds the threshold address and sends through the bot server as an AI client would. One $5 send lands, signed by both shares. Sends over the cap, exactly at the cap (gas takes it over) and to a stranger are refused, each with its expected code. It checks the chain shows the transaction succeeded from the threshold address and prints `PASS`.
 
 ```sh
 cargo build --release -p keyshare-mcp
@@ -151,6 +151,12 @@ scripts/anvil-threshold-test.sh      # needs anvil and cast on PATH
 ```
 
 It uses Anvil's public dev keys and throws everything away in `./anvil-test`.
+
+To run it on a fork of an OP Stack L2 instead, with the L1 data fee limited and counted toward the caps, point it at that chain's RPC:
+
+```sh
+KEYSHARE_ANVIL_FORK=https://mainnet.base.org scripts/anvil-threshold-test.sh
+```
 
 ## What's next
 
