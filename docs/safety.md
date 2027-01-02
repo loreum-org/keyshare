@@ -61,7 +61,7 @@ Bot wallet keys are not in the state folder. They come from environment variable
 
 ## What is kept only in memory
 
-Held requests and Hyperliquid request ids. A restart drops held requests (they never sign) and forgets which Hyperliquid request ids were used.
+Held requests and Hyperliquid request ids. A restart drops held requests (they never sign) and forgets which Hyperliquid request ids were used. Finished requests (sent or refused) are kept for 24 hours for status lookups, at most 10,000, then dropped; a signed request id still can't be reused, because the spend log refuses it.
 
 ## Dependency advisory
 
@@ -74,7 +74,6 @@ Known gaps that are fine on testnet but must be closed first:
 - Deleting both the spend log and the anchor resets spending history.
 - Allowlisted typed-data orders (for example Seaport or CoW) count as $0.
 - On OP-Stack L2s (for example Base), the L1 data fee is paid outside `gas_limit × max_fee_per_gas`, so the caps don't count it.
-- Finished requests stay in the server's memory until restart; there is no expiry.
 - An owner approval isn't tied to one specific hold (see [Owner approvals](owner-approvals.md)).
 - Prices are a fixed table in the signed policy, not a live feed.
 - Deleting `policy.state.json` lets an older signed policy load again. Keep old signed policies out of reach, or remove a compromised signer from `policy_signers`.
