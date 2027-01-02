@@ -394,7 +394,10 @@ impl Executor {
             }
         };
         let mut out = self.execute(caller, id, tx.clone(), None, dry_run).await?;
-        if let Ok(v) = &mut out {
+        // execute reports the amount with gas; fall back to the value-only figure.
+        if let Ok(v) = &mut out
+            && v["outflow_usd"].is_null()
+        {
             v["outflow_usd"] = json!(usd(outflow));
         }
         Ok(out)
@@ -480,11 +483,30 @@ impl Executor {
             }
             return Ok(Err(out));
         }
+        // Check again now that gas is set: the caps count the most it can pay in fees, so a send
+        // right at a cap passes the first check and fails here. Owner-approved sends skip caps.
+        let outflow = if approval.is_none() {
+            let (c, t) = (caller.to_string(), tx.clone());
+            match self.with_wallet(move |w| w.preview(&c, Action::Transaction(&t), now())).await? {
+                Ok(v) => Some(v.outflow_usd),
+                Err(r) => {
+                    if !dry_run {
+                        let (c, k, d, r2) = (caller.to_string(), key.clone(), tx_detail(&tx), r.clone());
+                        self.with_wallet(move |w| w.log_refusal(&c, &k, d, &r2, now())).await?;
+                        self.set_state(&key, refuse(r.clone()).0);
+                    }
+                    return Ok(Err(refusal(id, &r)));
+                }
+            }
+        } else {
+            None
+        };
         if dry_run {
             return Ok(Ok(json!({
                 "request_id": id,
                 "dry_run": true,
                 "policy_verdict": "allowed",
+                "outflow_usd": outflow.map(usd),
                 "simulation": sim,
                 "tx": { "nonce": tx.nonce, "gas_limit": tx.gas_limit, "max_fee_per_gas": tx.max_fee_per_gas },
             })));
@@ -509,7 +531,9 @@ impl Executor {
         let state = RequestState::Broadcast { tx_hash: signed.hash, approved_by_owner: approved };
         self.set_state(&key, Request { caller: caller.to_string(), id: id.to_string(), tx: submitted, state });
         match chain::broadcast(provider, &signed.raw).await {
-            Ok(_) => Ok(Ok(json!({ "request_id": id, "tx_hash": signed.hash, "simulation": sim }))),
+            Ok(_) => Ok(Ok(
+                json!({ "request_id": id, "tx_hash": signed.hash, "simulation": sim, "outflow_usd": outflow.map(usd) }),
+            )),
             Err(r) => {
                 let mut out = refusal(id, &r);
                 out["tx_hash"] = json!(signed.hash);

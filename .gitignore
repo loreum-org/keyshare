@@ -40,3 +40,4 @@ Thumbs.db
 
 # keyshare-mcp runtime state
 state/
+/anvil-test

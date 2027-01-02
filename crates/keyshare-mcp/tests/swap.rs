@@ -267,7 +267,8 @@ async fn erc20_swap_approves_exact_amount_then_swaps_to_self() {
     let out = &r["structuredContent"];
     assert_eq!(out["quote"]["fee"], 3000, "best of the quoted pools");
     assert_eq!(out["quote"]["slippage_bps"], 50, "defaults to the policy limit");
-    assert_eq!(out["approve"]["outflow_usd"], "100.000000", "the approve counts against the caps");
+    // The approve counts against the caps, plus the most it can pay in gas ($1.20 here).
+    assert_eq!(out["approve"]["outflow_usd"], "101.200000", "the approve counts against the caps");
 
     let sent = std::mem::take(&mut f.state.lock().unwrap().sent);
     assert_eq!(sent.len(), 2);
@@ -293,7 +294,8 @@ async fn native_swap_sends_value_through_weth() {
     let args = json!({"chain_id": 11155111, "buy_token": USDC, "amount": "0.01", "max_slippage_bps": 10});
     let r = swap(&f.app, args).await;
     assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(r["structuredContent"]["outflow_usd"], "25.000000");
+    // $25 swapped plus the most gas it can pay ($1.20 here).
+    assert_eq!(r["structuredContent"]["outflow_usd"], "26.200000");
     let sent = std::mem::take(&mut f.state.lock().unwrap().sent);
     assert_eq!(sent.len(), 1);
     let call = exactInputSingleCall::abi_decode(sent[0].input()).unwrap().params;
