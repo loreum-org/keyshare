@@ -187,8 +187,9 @@ impl Executor {
         self.active.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Puts a signed policy in force: version check, then the wallet's core rules and prices,
-    /// the Hyperliquid limits, the module switches and the token list, then the version record.
+    /// Puts a signed policy in force: version check and version record first, then the wallet's
+    /// core rules and prices, the in-process co-signers, the Hyperliquid limits, the module
+    /// switches and the token list.
     /// Refuses an older version, or the same version with other contents.
     pub async fn apply_policy(&self, loaded: LoadedPolicy, gate: &VersionGate) -> Result<PolicyRef, String> {
         gate.check(&loaded.reference).map_err(|e| e.to_string())?;

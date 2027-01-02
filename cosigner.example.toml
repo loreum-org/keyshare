@@ -1,0 +1,23 @@
+# Co-signer for one threshold bot (keyshare-mcp cosigner-serve cosigner.example.toml).
+# Run it on a different machine from the bot server. It holds share 2 of the bot's key and its
+# own copy of the owner-signed policy, and signs only what that policy allows.
+# Put HTTPS in front of it (a reverse proxy, or a host such as Railway that terminates TLS).
+
+[cosigner]
+listen = "0.0.0.0:9090"          # PORT in the environment overrides this
+state_dir = "./cosigner-state"   # its own spend log, audit log and policy version record
+share = "./cosigner.share.json"  # from `keyshare-mcp threshold-keygen`; delete it from the bot host
+bot = "filltape"                 # the bot in the signed policy this co-signer serves
+
+# SHA-256 of the token the bot server sends (`keyshare-mcp new-token`). The token itself goes in
+# the bot server's environment, in the variable named by cosigner_token_env.
+client_token_sha256 = "0x0000000000000000000000000000000000000000000000000000000000000000"
+
+# The same signed policy as the bot server (copy policy.toml and policy.toml.sig here).
+# Signers are configured here on their own, so a changed bot-server config can't widen them.
+policy = "./policy.toml"
+policy_signers = []             # your owner address, e.g. ["0x…"]
+
+# Owner keys that may approve held transactions. Match the bot server's admin_keys.
+admin_keys = []
+# policy_reload_secs = 5

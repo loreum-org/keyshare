@@ -5,6 +5,7 @@ pub mod admin;
 pub mod auth;
 pub mod chain;
 pub mod config;
+pub mod cosigner;
 pub mod exec;
 pub mod hl;
 pub mod policy;
@@ -32,7 +33,8 @@ pub async fn build(config: &Config, env: impl Fn(&str) -> Option<String>) -> Res
     let loaded = policy::load(config).map_err(|e| format!("policy {}: {e}", config.server.policy.display()))?;
     let gate = VersionGate::new(config.policy_state_path());
     gate.check(&loaded.reference).map_err(|e| e.to_string())?;
-    let (wallet, cosigners) = config.wallet(env, &loaded.set).map_err(|e| e.to_string())?;
+    let (wallet, cosigners, remote) = config.wallet(env, &loaded.set).map_err(|e| e.to_string())?;
+    check_remote_cosigners(&remote, loaded.reference).await?;
     let chains = Arc::new(Chains::new(&config.chains).map_err(|e| e.to_string())?);
     let tokens = Arc::new(loaded.set.prices.clone());
     let hold = config.server.hold_secs.unwrap_or(DEFAULT_HOLD_SECS);
@@ -43,6 +45,32 @@ pub async fn build(config: &Config, env: impl Fn(&str) -> Option<String>) -> Res
         .with_cosigners(cosigners);
     exec.apply_policy(loaded, &gate).await?;
     Ok(exec)
+}
+
+/// A remote co-signer that answers must hold the other half of the bot's key, or the server
+/// refuses to start. One that doesn't answer is only a warning: signing for that bot is refused
+/// (`THRESHOLD_UNAVAILABLE`) until it is back.
+async fn check_remote_cosigners(
+    remote: &[config::RemoteCheck],
+    policy: keyshare_core::policy_file::PolicyRef,
+) -> Result<(), String> {
+    for r in remote {
+        match r.cosigner.info().await {
+            Ok(info) if info.address != r.address => {
+                return Err(format!(
+                    "bot {}: co-signer holds a share for {}, but this bot's share is for {}",
+                    r.bot, info.address, r.address
+                ));
+            }
+            Ok(info) if info.policy != Some(policy) => eprintln!(
+                "warning: bot {}: co-signer has policy {:?}, this server {:?}; signing is refused until they match",
+                r.bot, info.policy, policy
+            ),
+            Ok(_) => eprintln!("bot {}: co-signer reachable, same address and policy", r.bot),
+            Err(e) => eprintln!("warning: bot {}: {}", r.bot, e.reason),
+        }
+    }
+    Ok(())
 }
 
 /// Polls the policy file every `server.policy_reload_secs` (default 5) and loads a newly signed

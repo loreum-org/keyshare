@@ -45,10 +45,11 @@ The server bots talk to, and the command line.
 
 | File | What it does |
 |---|---|
-| `main.rs` | Command line: `serve`, `new-token`, `freeze`, `unfreeze`, `hl-approve-agent`, `policy-hash`, `policy-sign`, `policy-verify`, `policy-migrate`. |
+| `main.rs` | Command line: `serve`, `cosigner-serve`, `threshold-keygen`, `threshold-refresh`, `new-token`, `freeze`, `unfreeze`, `hl-approve-agent`, `policy-hash`, `policy-sign`, `policy-verify`, `policy-migrate`. |
 | `lib.rs` | Builds the executor from config and signed policy, the policy reload loop, and the HTTP app: MCP at `/mcp`, owner endpoints, host check. |
 | `config.rs` | Reads and checks the TOML config. Bot keys come from environment variables. |
 | `policy.rs` | The signed policy file: loading and checking it, the `policy` tool summary, the audit verifier, and the migration from inline rules. |
+| `cosigner.rs` | The co-signer service (its own policy loading, audit log, HTTP API) and `RemoteCoSigner`, the connector's client for it. |
 | `auth.rs` | Bearer tokens. Matches a token's hash to a bot. |
 | `server.rs` | The generic MCP tools, plus dispatch into the Hyperliquid and Uniswap modules. |
 | `exec.rs` | Runs transactions: check, simulate, sign, send. Holds requests for the owner. Implements the module host traits and re-checks intents before signing. |

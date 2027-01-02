@@ -11,6 +11,8 @@ use alloy::primitives::{Address, B256};
 use keyshare_core::{Account, PlainPolicy, PriceTable, Signer, StatePaths, Wallet};
 use keyshare_signer::LocalSigner;
 use keyshare_signer::threshold::{KeyShare, LocalCoSigner, ThresholdSigner};
+
+use crate::cosigner::RemoteCoSigner;
 use serde::Deserialize;
 
 use crate::chain::ChainConfig;
@@ -114,21 +116,44 @@ pub struct BotConfig {
     pub admin_keys: Vec<Address>,
 }
 
-/// Where a threshold bot's key shares live. Both are files written with mode 0600.
+/// A threshold bot's share, and where its co-signer is. Set exactly one of `cosigner_url` or
+/// `cosigner_share`.
 ///
-/// With `cosigner_share` the co-signer runs inside this server: it re-checks every request against
-/// its own copy of the signed policy and its own spend log, but it is on the same machine, so a
-/// compromised host has both shares. That is for testnet. A co-signer on another machine is the
-/// next step (docs/threshold.md).
+/// - `cosigner_url`: the co-signer runs as its own service (`keyshare-mcp cosigner-serve`),
+///   ideally on another machine, holding share 2 and its own copy of the signed policy. This
+///   server never sees share 2.
+/// - `cosigner_share`: the co-signer runs inside this server. It still re-checks every request
+///   against the signed policy with its own spend log, but a compromised host has both shares.
+///   Testnet only (docs/threshold.md).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThresholdConfig {
     pub share: PathBuf,
-    pub cosigner_share: PathBuf,
+    #[serde(default)]
+    pub cosigner_share: Option<PathBuf>,
+    #[serde(default)]
+    pub cosigner_url: Option<String>,
+    /// Environment variable holding the token the co-signer service expects.
+    #[serde(default)]
+    pub cosigner_token_env: Option<String>,
 }
 
-/// A bot's signer, and its in-process co-signer if it has a threshold key.
-type BotSigner = (Box<dyn Signer>, Option<Arc<LocalCoSigner>>);
+/// A remote co-signer, to check at startup that it holds the other half of this bot's key.
+pub struct RemoteCheck {
+    pub bot: String,
+    pub address: Address,
+    pub cosigner: Arc<RemoteCoSigner>,
+}
+
+/// A bot's co-signer, if it has a threshold key.
+enum BuiltCoSigner {
+    None,
+    Local(Arc<LocalCoSigner>),
+    Remote(Arc<RemoteCoSigner>),
+}
+
+/// A bot's signer and its co-signer.
+type BotSigner = (Box<dyn Signer>, BuiltCoSigner);
 
 /// In-process co-signers by bot id. The executor hands each one the signed policy on every load.
 pub type CoSigners = HashMap<String, (Arc<LocalCoSigner>, Vec<Address>)>;
@@ -218,11 +243,31 @@ impl Config {
             (Some(var), None) => {
                 let key = env(var).ok_or_else(|| ConfigError::MissingKey { bot: bot.to_string(), var: var.clone() })?;
                 let signer = LocalSigner::from_hex(&key).map_err(|e| bad(e.to_string()))?;
-                Ok((Box::new(signer), None))
+                Ok((Box::new(signer), BuiltCoSigner::None))
+            }
+            (None, Some(t)) if t.cosigner_url.is_some() => {
+                if t.cosigner_share.is_some() {
+                    return Err(bad("set exactly one of cosigner_url or cosigner_share".into()));
+                }
+                let url = t.cosigner_url.as_deref().unwrap_or_default();
+                let var =
+                    t.cosigner_token_env.as_ref().ok_or_else(|| bad("cosigner_url needs cosigner_token_env".into()))?;
+                let token =
+                    env(var).ok_or_else(|| ConfigError::MissingKey { bot: bot.to_string(), var: var.clone() })?;
+                let share = KeyShare::load(&t.share).map_err(|e| bad(e.to_string()))?;
+                let co = Arc::new(RemoteCoSigner::new(url, token).map_err(bad)?);
+                let signer = ThresholdSigner::new(share, co.clone()).map_err(|e| bad(e.to_string()))?;
+                Ok((Box::new(signer), BuiltCoSigner::Remote(co)))
             }
             (None, Some(t)) => {
+                let Some(co_path) = &t.cosigner_share else {
+                    return Err(bad("set cosigner_url (or cosigner_share for an in-process co-signer)".into()));
+                };
+                if t.cosigner_token_env.is_some() {
+                    return Err(bad("cosigner_token_env goes with cosigner_url".into()));
+                }
                 let share = KeyShare::load(&t.share).map_err(|e| bad(e.to_string()))?;
-                let co_share = KeyShare::load(&t.cosigner_share).map_err(|e| bad(e.to_string()))?;
+                let co_share = KeyShare::load(co_path).map_err(|e| bad(e.to_string()))?;
                 if share.address() != co_share.address() {
                     return Err(bad("share and cosigner_share are for different addresses".into()));
                 }
@@ -232,30 +277,36 @@ impl Config {
                 }
                 let co = Arc::new(LocalCoSigner::new(co_share, &log).map_err(|e| bad(e.to_string()))?);
                 let signer = ThresholdSigner::new(share, co.clone()).map_err(|e| bad(e.to_string()))?;
-                Ok((Box::new(signer), Some(co)))
+                Ok((Box::new(signer), BuiltCoSigner::Local(co)))
             }
             _ => Err(bad("set exactly one of key_env or threshold".into())),
         }
     }
 
     /// Builds the wallet under `policy`, reading each bot's key with `env`. Also returns the
-    /// in-process co-signers of threshold bots, which refuse everything until given a policy.
+    /// in-process co-signers of threshold bots, which refuse everything until given a policy, and
+    /// the remote ones to check at startup.
     pub fn wallet(
         &self,
         env: impl Fn(&str) -> Option<String>,
         policy: &PolicySet,
-    ) -> Result<(Wallet, CoSigners), ConfigError> {
+    ) -> Result<(Wallet, CoSigners, Vec<RemoteCheck>), ConfigError> {
         let mut accounts = HashMap::new();
         let mut cosigners = CoSigners::new();
+        let mut remote = Vec::new();
         std::fs::create_dir_all(&self.server.state_dir)
             .map_err(|e| ConfigError::Read(self.server.state_dir.clone(), e))?;
         for (bot, cfg) in &self.bots {
             let rules = policy.bots.get(bot).ok_or_else(|| ConfigError::Other(format!("policy has no bot {bot}")))?;
             let (signer, co) = self.signer(bot, cfg, &env)?;
-            if let Some(co) = co {
-                cosigners.insert(bot.clone(), (co, cfg.admin_keys.clone()));
-            }
             let own = signer.address();
+            match co {
+                BuiltCoSigner::None => {}
+                BuiltCoSigner::Local(co) => {
+                    cosigners.insert(bot.clone(), (co, cfg.admin_keys.clone()));
+                }
+                BuiltCoSigner::Remote(co) => remote.push(RemoteCheck { bot: bot.clone(), address: own, cosigner: co }),
+            }
             accounts.insert(
                 bot.clone(),
                 Account {
@@ -270,7 +321,7 @@ impl Config {
             .map_err(|e| ConfigError::Read(self.server.state_dir.clone(), e))?;
         let wallet = Wallet::open(accounts, Box::new(prices), &self.state_paths())
             .map_err(|e| ConfigError::Other(e.to_string()))?;
-        Ok((wallet, cosigners))
+        Ok((wallet, cosigners, remote))
     }
 
     pub fn hyperliquid(&self, policy: &PolicySet) -> Result<Hyperliquid, ConfigError> {

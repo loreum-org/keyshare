@@ -27,12 +27,12 @@ use dkls23::protocols::dkg::{
     BroadcastDerivationPhase2to4, BroadcastDerivationPhase3to4, ProofCommitment, TransmitInitMulPhase3to4,
     TransmitInitZeroSharePhase2to4, TransmitInitZeroSharePhase3to4,
 };
-use dkls23::protocols::signing::{
-    Broadcast3to4, KeepPhase2to3, SignData, TransmitPhase1to2, TransmitPhase2to3, UniqueKeep2to3,
-};
+/// Protocol message types, re-exported so a transport can name them.
+pub use dkls23::protocols::signing::{Broadcast3to4, TransmitPhase1to2, TransmitPhase2to3};
+use dkls23::protocols::signing::{KeepPhase2to3, SignData, UniqueKeep2to3};
 use dkls23::protocols::{Abort, AbortKind, Parameters, PartyIndex};
 use dkls23::{DkgSession, SignSession};
-use k256::Secp256k1;
+pub use k256::Secp256k1;
 use keyshare_core::approval::{self, Decision};
 use keyshare_core::policy::{Action, PolicyEngine};
 use keyshare_core::policy_file::PolicyRef;
@@ -419,7 +419,7 @@ struct CoState {
     spend: SpendLog,
     sessions: HashMap<B256, OpenSession>,
     /// Set when the bot side sent a message that leaks OT state if answered again. Kept in
-    /// `ban_file` so a restart doesn't clear it; only new shares (a fresh key) start clean.
+    /// `ban_file` so a restart doesn't clear it. After replacing the key, delete that file.
     banned: bool,
     ban_file: std::path::PathBuf,
 }
@@ -448,6 +448,16 @@ impl LocalCoSigner {
         Ok(Self { share, state: Mutex::new(state) })
     }
 
+    /// The wallet address this co-signer's share signs for.
+    pub fn address(&self) -> Address {
+        self.share.address
+    }
+
+    /// The policy in force, if any.
+    pub fn policy_ref(&self) -> Option<PolicyRef> {
+        self.lock().policy.as_ref().map(|p| p.policy)
+    }
+
     /// Swaps in a newly signed policy the co-signer verified itself.
     pub fn set_policy(&self, policy: CoSignerPolicy) {
         self.lock().policy = Some(policy);
@@ -465,8 +475,13 @@ impl LocalCoSigner {
     fn on_abort(state: &mut CoState, a: &Abort) -> Refusal {
         if matches!(a.kind, AbortKind::BanCounterparty(_)) {
             state.banned = true;
-            // Best effort: the in-memory ban holds regardless.
-            let _ = std::fs::write(&state.ban_file, abort_text(a));
+            // The in-memory ban holds regardless; say so loudly if it won't survive a restart.
+            if let Err(e) = std::fs::write(&state.ban_file, abort_text(a)) {
+                eprintln!(
+                    "warning: co-signer ban could not be saved to {} ({e}); it lasts only until restart",
+                    state.ban_file.display()
+                );
+            }
         }
         refuse(RefusalCode::ThresholdUnavailable, abort_text(a))
     }

@@ -56,6 +56,20 @@ if [ -n "${KEYSHARE_POLICY:-}" ]; then
   fi
 fi
 
+# Co-signer mode: this container runs only a threshold bot's co-signer. The share comes from
+# a variable (written 0600, never printed); its signed policy comes from KEYSHARE_POLICY above.
+if [ -n "${KEYSHARE_COSIGNER_TOML:-}" ]; then
+  if [ -n "${KEYSHARE_COSIGNER_SHARE:-}" ] && [ ! -f /data/cosigner.share.json ]; then
+    tmp=/data/cosigner.share.json.tmp
+    rm -f "$tmp"
+    ( umask 077; printf '%s\n' "$KEYSHARE_COSIGNER_SHARE" > "$tmp" )
+    mv -f "$tmp" /data/cosigner.share.json
+  fi
+  unset KEYSHARE_COSIGNER_SHARE
+  printf '%s\n' "$KEYSHARE_COSIGNER_TOML" > /tmp/cosigner.toml
+  exec keyshare-mcp cosigner-serve /tmp/cosigner.toml
+fi
+
 if [ -n "${KEYSHARE_TOML:-}" ]; then
   printf '%s\n' "$KEYSHARE_TOML" > /tmp/keyshare.toml
   exec keyshare-mcp serve /tmp/keyshare.toml

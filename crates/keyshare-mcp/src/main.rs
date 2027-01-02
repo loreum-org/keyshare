@@ -12,6 +12,7 @@ use keyshare_signer::{LocalSigner, threshold};
 const USAGE: &str = "\
 usage:
   keyshare-mcp serve <config.toml>             run the connector
+  keyshare-mcp cosigner-serve <cosigner.toml>  run a threshold bot's co-signer as its own service
   keyshare-mcp new-token                       print a bot token and its sha256 for the config
   keyshare-mcp freeze <config.toml> [bot]      kill switch on (all bots, or one)
   keyshare-mcp unfreeze <config.toml> [bot]    kill switch off
@@ -37,6 +38,7 @@ async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["serve", path] => serve(PathBuf::from(path)).await,
+        ["cosigner-serve", path] => cosigner_serve(Path::new(path)).await,
         ["new-token"] => {
             let (token, hash) = new_token();
             println!("token:             {token}\ncredential_sha256: \"{hash}\"");
@@ -67,6 +69,31 @@ async fn main() -> ExitCode {
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+async fn cosigner_serve(path: &Path) -> Result<()> {
+    use keyshare_mcp::cosigner::{self, CosignerConfig, CosignerService};
+    let config = CosignerConfig::load(path)?;
+    let svc = Arc::new(tokio::task::spawn_blocking(move || CosignerService::open(config.cosigner)).await??);
+    let info = svc.info();
+    eprintln!("co-signer for bot {}: {}", info.bot, info.address);
+    if let Some(p) = info.policy {
+        eprintln!("policy version {} ({})", p.version, p.hash);
+    }
+    let port = std::env::var("PORT").ok();
+    let listen = match port.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("0.0.0.0:{p}"),
+        None => svc.listen().to_string(),
+    };
+    cosigner::spawn_reload(svc.clone());
+    let listener = tokio::net::TcpListener::bind(&listen).await?;
+    eprintln!("listening on {}", listener.local_addr()?);
+    axum::serve(listener, cosigner::app(svc))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
 
 async fn serve(path: PathBuf) -> Result<()> {
     let config = Config::load(&path)?;
@@ -132,7 +159,13 @@ fn threshold_keygen(dir: &Path) -> Result<()> {
         }
     }
     share.save_new(&a)?;
-    co.save_new(&b)?;
+    if let Err(e) = co.save_new(&b) {
+        return Err(format!(
+            "{e}. {} was written but is useless without its pair: delete it and run threshold-keygen again",
+            a.display()
+        )
+        .into());
+    }
     println!(
         "address: {}
 bot share:       {}
