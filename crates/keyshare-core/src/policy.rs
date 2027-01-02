@@ -57,6 +57,11 @@ pub trait PolicyEngine: Send + Sync {
     /// What the caller may see about its own limits (the `limits` tool). Allowlists are counted,
     /// not listed.
     fn limits(&self) -> Limits;
+
+    /// The most the L1 data fee of `tx` may cost, on chains where the policy limits it.
+    fn max_l1_fee_wei(&self, _tx: &TxEip1559) -> Option<U256> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -201,11 +206,29 @@ pub struct PlainPolicy {
     /// input (basis points). Covers slippage, pool fee and price-table drift. Default 500.
     #[serde(default = "default_price_deviation_bps")]
     pub max_price_deviation_bps: u32,
+    /// Chains that charge an L1 data fee outside `gas_limit × max_fee_per_gas` (OP Stack L2s such
+    /// as Base), with the most that fee may cost per byte of the signed transaction.
+    #[serde(default)]
+    pub l1_data_fee: Vec<L1DataFeeRule>,
     /// The wallet's own address, set when the wallet is built. Swap output may go here without
     /// being on `recipients_allow`.
     #[serde(skip)]
     pub own_address: Option<Address>,
 }
+
+/// The L1 data fee limit for one chain. The caps count `(unsigned tx bytes + 68) × max_wei_per_byte`
+/// on top of gas, and the connector refuses a send while the chain's own fee bound is higher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct L1DataFeeRule {
+    pub chain_id: u64,
+    /// In the chain's native token's base unit (wei).
+    pub max_wei_per_byte: u64,
+}
+
+/// Signature bytes added to an unsigned transaction, the same allowance the OP Stack fee oracle
+/// uses in `getL1FeeUpperBound`.
+pub const L1_SIGNATURE_BYTES: usize = 68;
 
 fn default_slippage_bps() -> u32 {
     100
@@ -269,16 +292,26 @@ impl PlainPolicy {
     ) -> Result<UsdMicros, Refusal> {
         let moved = self.check_transaction_value(tx, prices, approved)?;
         moved
-            .checked_add(Self::max_gas_usd(tx, prices)?)
+            .checked_add(self.max_gas_usd(tx, prices)?)
             .ok_or_else(|| refuse(RefusalCode::Internal, "USD value overflow"))
     }
 
-    /// The most `tx` can pay in gas, in micro-USD at the configured native price.
-    pub fn max_gas_usd(tx: &TxEip1559, prices: &dyn PriceSource) -> Result<UsdMicros, Refusal> {
-        let wei = U256::from(tx.gas_limit)
-            .checked_mul(U256::from(tx.max_fee_per_gas))
-            .ok_or_else(|| refuse(RefusalCode::Internal, "gas cost overflow"))?;
+    /// The most `tx` can pay in fees, in micro-USD at the configured native price: execution gas
+    /// plus, on chains listed in `l1_data_fee`, the L1 data fee at its limit.
+    pub fn max_gas_usd(&self, tx: &TxEip1559, prices: &dyn PriceSource) -> Result<UsdMicros, Refusal> {
+        let overflow = || refuse(RefusalCode::Internal, "gas cost overflow");
+        let mut wei = U256::from(tx.gas_limit).checked_mul(U256::from(tx.max_fee_per_gas)).ok_or_else(overflow)?;
+        if let Some(l1) = self.max_l1_fee_wei(tx) {
+            wei = wei.checked_add(l1).ok_or_else(overflow)?;
+        }
         Self::price(prices, tx.chain_id, None, wei)
+    }
+
+    /// The most the L1 data fee of `tx` may cost under this policy, if its chain has a limit.
+    pub fn max_l1_fee_wei(&self, tx: &TxEip1559) -> Option<U256> {
+        let rule = self.l1_data_fee.iter().find(|r| r.chain_id == tx.chain_id)?;
+        let bytes = alloy::consensus::SignableTransaction::encoded_for_signing(tx).len() + L1_SIGNATURE_BYTES;
+        Some(U256::from(bytes) * U256::from(rule.max_wei_per_byte))
     }
 
     /// What the transaction moves, without gas.
@@ -496,6 +529,10 @@ impl PolicyEngine for PlainPolicy {
             max_slippage_bps: self.max_slippage_bps,
         }
     }
+
+    fn max_l1_fee_wei(&self, tx: &TxEip1559) -> Option<U256> {
+        PlainPolicy::max_l1_fee_wei(self, tx)
+    }
 }
 
 /// Dollars and cents, rounded up to the cent, so an amount just over a cap never prints as equal
@@ -588,6 +625,31 @@ mod tests {
         let p = policy();
         let v = p.check_owner_approved(Action::Transaction(&with_gas(usdc_transfer(STRANGER, 1000))), &prices());
         assert_eq!(v.expect("approved").outflow_usd, 1020 * MICROS_PER_USD);
+    }
+
+    #[test]
+    fn l1_data_fee_counts_at_its_limit_on_listed_chains() {
+        let t = usdc_transfer(FRIEND, 100);
+        let bytes = (alloy::consensus::SignableTransaction::encoded_for_signing(&t).len() + L1_SIGNATURE_BYTES) as u64;
+        // A limit that makes this transaction's data fee exactly 0.01 ETH: $20 at $2000.
+        let per_byte = 10_000_000_000_000_000 / bytes;
+        let wei = U256::from(bytes * per_byte);
+        let mut p = policy();
+        p.l1_data_fee = vec![L1DataFeeRule { chain_id: CHAIN, max_wei_per_byte: per_byte }];
+        assert_eq!(p.max_l1_fee_wei(&t), Some(wei));
+        let usd = PlainPolicy::price(&prices(), CHAIN, None, wei).expect("priced");
+        let v = p.check(Action::Transaction(&t), 0, &prices()).expect("allowed");
+        assert_eq!(v.outflow_usd, 100 * MICROS_PER_USD + usd);
+        assert!(usd > 19 * MICROS_PER_USD);
+
+        // The fee can push a send over the cap.
+        let r = p.check(Action::Transaction(&usdc_transfer(FRIEND, 190)), 0, &prices());
+        assert_eq!(code(r), RefusalCode::PerTxCapExceeded);
+
+        // Other chains are unaffected.
+        p.l1_data_fee[0].chain_id = CHAIN + 1;
+        assert_eq!(p.max_l1_fee_wei(&t), None);
+        assert_eq!(p.check(Action::Transaction(&t), 0, &prices()).expect("allowed").outflow_usd, 100 * MICROS_PER_USD);
     }
 
     #[test]

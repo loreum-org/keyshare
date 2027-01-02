@@ -25,6 +25,9 @@ pub enum RefusalCode {
     CounterBehindAnchor,
     SimRevert,
     RpcUnavailable,
+    /// The chain's current L1 data fee bound is above the policy's `l1_data_fee` limit, or the
+    /// chain is marked OP Stack and the policy sets no limit for it.
+    L1FeeTooHigh,
     ThresholdUnavailable,
     /// Swap: asked for more slippage than the policy allows.
     SlippageTooHigh,

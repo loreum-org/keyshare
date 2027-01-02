@@ -210,6 +210,7 @@ mod tests {
             require_admin_cosign_above_usd: None,
             max_slippage_bps: 100,
             max_price_deviation_bps: 500,
+            l1_data_fee: vec![],
             own_address: None,
         }
     }

@@ -80,6 +80,7 @@ A refused call returns `refused: true`, a `code`, a plain `reason`, and the `req
 | `COUNTER_BEHIND_ANCHOR` | The spend log looks rolled back. Signing stops until an operator looks. |
 | `SIM_REVERT` | The transaction would revert on chain. |
 | `RPC_UNAVAILABLE` | The chain's RPC failed or answered wrongly. |
+| `L1_FEE_TOO_HIGH` | On an OP Stack L2, the L1 data fee could cost more than the policy's `l1_data_fee` limit, or the policy sets no limit for that chain. |
 | `SLIPPAGE_TOO_HIGH` | A swap would accept too little output. |
 | `NO_ROUTE` | No Uniswap pool quotes this pair. |
 | `MARKET_NOT_ALLOWED` | The bot may not trade this Hyperliquid coin. |

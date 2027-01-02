@@ -37,6 +37,13 @@ router = "0x3bFA4769FB09eefC5a80d6E87c3B9C650f7Ae48E"   # SwapRouter02
 quoter = "0xEd1f6473345F45b75F8179591dd5bA1888cf2FB3"   # QuoterV2
 weth = "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14"
 
+# An OP Stack L2 charges an L1 data fee on top of gas. Mark it so sends are refused unless the
+# bot's policy limits that fee (l1_data_fee), which is then counted toward the caps.
+# [[chains]]
+# id = 84532                   # Base Sepolia
+# rpc_url = "https://sepolia.base.org"
+# op_stack = true
+
 [bots.filltape]
 credential_sha256 = "0x0000000000000000000000000000000000000000000000000000000000000000"
 key_env = "FILLTAPE_KEY"

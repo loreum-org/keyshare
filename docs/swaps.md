@@ -28,3 +28,12 @@ Only `exactInputSingle` is checked this way. Don't allowlist the router's other 
 ## Selling the native token
 
 Leave out `sell_token` to sell ETH (or the chain's native token). The router wraps it. Use the wrapped token's address (`weth` in the config) as `buy_token` to buy the native token's wrapped form.
+
+## Testing on a mainnet fork
+
+`scripts/anvil-swap-test.sh` runs swaps against the real Uniswap v3 pools on an [Anvil](https://getfoundry.sh) fork of Ethereum mainnet, through the bot server and a separate co-signer. It sets the price table from the pool, swaps 0.005 ETH for USDC, then 5 USDC for WETH (approving the router for exactly 5 USDC first), and checks the balances, that no allowance is left over, and that both transactions succeeded from the threshold address. A swap over the per-send cap and one asking for too much slippage are refused. It prints `PASS`.
+
+```sh
+cargo build --release -p keyshare-mcp
+scripts/anvil-swap-test.sh      # needs anvil and cast on PATH; KEYSHARE_FORK_URL picks the RPC
+```

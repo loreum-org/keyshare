@@ -45,6 +45,9 @@ typed_data_allow = []
 max_slippage_bps = 100         # swaps accept at most 1% below the quote
 max_price_deviation_bps = 500  # swap minimum output must be within 5% of the input at the prices above
 # require_admin_cosign_above_usd = 100   # owner approves anything above this, even inside the caps
+# On OP Stack L2s (Base, Optimism) the L1 data fee is counted toward the caps at this limit, per byte
+# of the transaction. Sends pause while the chain's own fee bound is above it.
+# l1_data_fee = [{ chain_id = 84532, max_wei_per_byte = 10_000_000_000 }]
 
 [[bots.filltape.core.contracts_allow]]
 addr = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"

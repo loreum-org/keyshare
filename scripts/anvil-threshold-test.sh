@@ -3,6 +3,8 @@
 # Run from the keyshare repo root after `cargo build --release -p keyshare-mcp`, on a build
 # that has the separate co-signer (PR #31 or later).
 # Needs Foundry (anvil, cast) on PATH. Everything goes in ./anvil-test and is thrown away.
+# KEYSHARE_ANVIL_FORK=<OP Stack RPC> (for example https://mainnet.base.org) runs it on a fork of
+# that L2 instead, with the L1 data fee counted toward the caps.
 set -eu
 BIN=${KEYSHARE_BIN:-$PWD/target/release/keyshare-mcp}
 W=${KEYSHARE_TEST_DIR:-$PWD/anvil-test}
@@ -13,11 +15,22 @@ FUNDER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 OWNER_KEY=0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6   # account 9
 RECIPIENT=0x000000000000000000000000000000000000bEEF                           # empty address
 RPC=http://127.0.0.1:8545
-CHAIN=31337
+FORK=${KEYSHARE_ANVIL_FORK:-}
 
-anvil --silent > anvil.log 2>&1 & PIDS=$!
+if [ -n "$FORK" ]; then
+  anvil --silent --fork-url "$FORK" > anvil.log 2>&1 & PIDS=$!
+else
+  anvil --silent > anvil.log 2>&1 & PIDS=$!
+fi
 trap 'kill $PIDS 2>/dev/null || true' EXIT
-sleep 2
+sleep 3
+CHAIN=$(cast chain-id --rpc-url $RPC)
+# On an OP Stack fork, limit the L1 data fee (counted toward the caps) and mark the chain.
+L1_POLICY=""; L1_CHAIN=""
+if [ -n "$FORK" ]; then
+  L1_POLICY="l1_data_fee = [{ chain_id = $CHAIN, max_wei_per_byte = 10_000_000_000 }]"
+  L1_CHAIN="op_stack = true"
+fi
 
 # 1. Signed policy, one copy per side.
 cat > bot/policy.toml <<EOF
@@ -31,6 +44,7 @@ chains = [$CHAIN]
 per_tx_cap_usd = 20
 daily_cap_usd = 50
 recipients_allow = ["$RECIPIENT"]
+$L1_POLICY
 EOF
 export OWNER_KEY
 "$BIN" policy-sign bot/policy.toml OWNER_KEY > /dev/null
@@ -64,6 +78,7 @@ policy_signers = ["$OWNER"]
 [[chains]]
 id = $CHAIN
 rpc_url = "$RPC"
+$L1_CHAIN
 [bots.tss]
 credential_sha256 = "$BOT_HASH"
 [bots.tss.threshold]
@@ -95,7 +110,11 @@ sleep 2
 grep -h "co-signer\|bot tss" co.log bot.log
 
 # 6. Fund the threshold address.
-cast send -q --rpc-url $RPC --private-key $FUNDER_KEY "$ADDR" --value 1ether
+if [ -n "$FORK" ]; then
+  cast rpc -q --rpc-url $RPC anvil_setBalance "$ADDR" 0xde0b6b3a7640000 > /dev/null   # 1 ETH
+else
+  cast send -q --rpc-url $RPC --private-key $FUNDER_KEY "$ADDR" --value 1ether
+fi
 echo "funded: $(cast balance --ether --rpc-url $RPC "$ADDR") ETH"
 
 # 7. Ask the bot server to send, as an AI client would (MCP over HTTP).
@@ -115,20 +134,26 @@ OUT=$(call $RECIPIENT 0.002)
 echo "$OUT" | grep -o '"outflow_usd":"[0-9.]*"' | head -1   # $5 plus the most it can pay in gas
 echo "$OUT" | grep -q '"isError":false' || { echo "FAIL: $OUT"; exit 1; }
 HASH=$(echo "$OUT" | grep -o '"tx_hash":"0x[0-9a-f]*"' | head -1 | cut -d'"' -f4)
+expect() {   # expect <code> <to> <amount>
+  GOT=$(call "$2" "$3" | grep -o '"code":"[A-Z_]*"' | head -1 | cut -d'"' -f4)
+  echo "$GOT"
+  [ "$GOT" = "$1" ] || { echo "FAIL: expected $1"; exit 1; }
+}
 echo "--- send 0.02 ETH (\$50) : over the \$20 per-send cap, must be refused"
-call $RECIPIENT 0.02 | grep -o '"code":"[A-Z_]*"' | head -1
+expect PER_TX_CAP_EXCEEDED $RECIPIENT 0.02
 echo "--- send 0.008 ETH (exactly \$20): refused, because its gas takes it over the cap"
-call $RECIPIENT 0.008 | grep -o '"code":"[A-Z_]*"' | head -1
+expect PER_TX_CAP_EXCEEDED $RECIPIENT 0.008
 echo "--- send to a stranger: must be refused"
-call 0x000000000000000000000000000000000000dEaD 0.001 | grep -o '"code":"[A-Z_]*"' | head -1
+expect RECIPIENT_NOT_ALLOWED 0x000000000000000000000000000000000000dEaD 0.001
 
 # 8. Check the chain.
 sleep 2
 FROM=$(cast tx --rpc-url $RPC "$HASH" from)
-STATUS=$(cast receipt --rpc-url $RPC "$HASH" status)
+STATUS=$(cast receipt --rpc-url $RPC "$HASH" status | cut -d" " -f1)
 echo "tx $HASH"
 echo "from $FROM, status $STATUS"
 echo "recipient balance: $(cast balance --ether --rpc-url $RPC $RECIPIENT) ETH"
 echo "--- co-signer audit log (its own copy, on its side)"
 grep -o '"event":"[a-z_]*"' co/state/audit.jsonl
+[ "$STATUS" = 1 ] || { echo "FAIL: transaction status $STATUS"; exit 1; }
 [ "$(echo "$FROM" | tr A-F a-f)" = "$(echo "$ADDR" | tr A-F a-f)" ] && echo "PASS: sent from the threshold address" || { echo "FAIL"; exit 1; }

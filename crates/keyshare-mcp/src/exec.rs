@@ -441,6 +441,38 @@ impl Executor {
         })))
     }
 
+    /// On a chain with an L1 data fee, the policy's limit on that fee is what the caps count, so
+    /// refuse while the chain's own bound is higher. An OP Stack chain with no limit is refused.
+    async fn check_l1_fee(
+        &self,
+        caller: &str,
+        provider: &alloy::providers::RootProvider,
+        tx: &TxEip1559,
+    ) -> Result<Result<(), Refusal>, String> {
+        let (c, t) = (caller.to_string(), tx.clone());
+        let limit = match self.with_wallet(move |w| w.max_l1_fee_wei(&c, &t)).await? {
+            Ok(l) => l,
+            Err(r) => return Ok(Err(r)),
+        };
+        let Some(limit) = limit else {
+            if self.chains.is_op_stack(tx.chain_id) {
+                let why =
+                    format!("chain {} charges an L1 data fee and the policy sets no l1_data_fee limit", tx.chain_id);
+                return Ok(Err(Refusal::new(RefusalCode::L1FeeTooHigh, why)));
+            }
+            return Ok(Ok(()));
+        };
+        let bound = match chain::l1_fee_upper_bound(provider, tx).await {
+            Ok(b) => b,
+            Err(r) => return Ok(Err(r)),
+        };
+        if bound > limit {
+            let why = format!("L1 data fee could reach {bound} wei, over the policy limit of {limit} wei");
+            return Ok(Err(Refusal::new(RefusalCode::L1FeeTooHigh, why)));
+        }
+        Ok(Ok(()))
+    }
+
     /// Fill, simulate, sign (with the owner's approval if given) and broadcast.
     async fn execute(
         &self,
@@ -482,6 +514,14 @@ impl Executor {
                 self.set_state(&key, refuse(r).0);
             }
             return Ok(Err(out));
+        }
+        if let Err(r) = self.check_l1_fee(caller, provider, &tx).await? {
+            if !dry_run {
+                let (c, k, d, r2) = (caller.to_string(), key.clone(), tx_detail(&tx), r.clone());
+                self.with_wallet(move |w| w.log_refusal(&c, &k, d, &r2, now())).await?;
+                self.set_state(&key, refuse(r.clone()).0);
+            }
+            return Ok(Err(refusal(id, &r)));
         }
         // Check again now that gas is set: the caps count the most it can pay in fees, so a send
         // right at a cap passes the first check and fails here. Owner-approved sends skip caps.
