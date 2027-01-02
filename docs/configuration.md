@@ -89,8 +89,8 @@ The bot's spending rules. [Policy](policy.md) explains how each is applied.
 | Setting | Required | Meaning |
 |---|---|---|
 | `chains` | yes | Chain ids this bot may use. |
-| `per_tx_cap_usd` | yes | Most a single request may move, in whole USD. |
-| `daily_cap_usd` | yes | Most the bot may move in any rolling 24 hours, in whole USD. |
+| `per_tx_cap_usd` | yes | Most a single request may move, in whole USD, gas included. |
+| `daily_cap_usd` | yes | Most the bot may move in any rolling 24 hours, in whole USD, gas included. |
 | `recipients_allow` | no | Addresses the bot may send to. Each is a bare address (any of the bot's chains) or `{ addr = "0x...", chains = [11155111] }`. |
 | `contracts_allow` | no | Contract functions the bot may call. See below. |
 | `typed_data_allow` | no | EIP-712 messages the bot may sign. See below. |

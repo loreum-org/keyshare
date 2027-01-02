@@ -197,7 +197,7 @@ fn cosigner_keeps_its_own_daily_total_when_the_bot_server_forgets() {
 
     let signer = ThresholdSigner::new(bot.clone(), co_signer.clone()).unwrap();
     let mut w = wallet(&dir.path().join("state-a"), signer, 200, 1, &[]);
-    w.sign_transaction(BOT, "a", send(200, 0), NOW).unwrap();
+    w.sign_transaction(BOT, "a", send(199, 0), NOW).unwrap();
     drop(w);
 
     // A compromised host wipes its state and starts fresh. The co-signer still counts $200.

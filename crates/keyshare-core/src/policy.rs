@@ -257,8 +257,32 @@ impl PlainPolicy {
         })
     }
 
-    /// Static rules for a transaction. Returns its USD outflow.
+    /// Static rules for a transaction. Returns its USD outflow: what it moves plus the most it
+    /// can pay in gas (`gas_limit × max_fee_per_gas`, in the chain's native token). Unused gas is
+    /// refunded, so this over-counts a little; counting less would let a bot drain the wallet
+    /// through fees (a high priority fee is paid in full).
     fn check_transaction(
+        &self,
+        tx: &TxEip1559,
+        prices: &dyn PriceSource,
+        approved: bool,
+    ) -> Result<UsdMicros, Refusal> {
+        let moved = self.check_transaction_value(tx, prices, approved)?;
+        moved
+            .checked_add(Self::max_gas_usd(tx, prices)?)
+            .ok_or_else(|| refuse(RefusalCode::Internal, "USD value overflow"))
+    }
+
+    /// The most `tx` can pay in gas, in micro-USD at the configured native price.
+    pub fn max_gas_usd(tx: &TxEip1559, prices: &dyn PriceSource) -> Result<UsdMicros, Refusal> {
+        let wei = U256::from(tx.gas_limit)
+            .checked_mul(U256::from(tx.max_fee_per_gas))
+            .ok_or_else(|| refuse(RefusalCode::Internal, "gas cost overflow"))?;
+        Self::price(prices, tx.chain_id, None, wei)
+    }
+
+    /// What the transaction moves, without gas.
+    fn check_transaction_value(
         &self,
         tx: &TxEip1559,
         prices: &dyn PriceSource,
@@ -474,8 +498,11 @@ impl PolicyEngine for PlainPolicy {
     }
 }
 
+/// Dollars and cents, rounded up to the cent, so an amount just over a cap never prints as equal
+/// to it.
 fn usd(micros: UsdMicros) -> String {
-    format!("{}.{:02}", micros / MICROS_PER_USD, (micros % MICROS_PER_USD) / 10_000)
+    let cents = micros.div_ceil(10_000);
+    format!("{}.{:02}", cents / 100, cents % 100)
 }
 
 #[cfg(test)]
@@ -541,6 +568,26 @@ mod tests {
 
     fn code(r: Result<Verdict, Refusal>) -> RefusalCode {
         r.expect_err("should refuse").code
+    }
+
+    #[test]
+    fn worst_case_gas_counts_toward_both_caps() {
+        // 100,000 gas at 100 gwei is 0.01 ETH: $20 at $2000.
+        let with_gas = |t: TxEip1559| TxEip1559 { gas_limit: 100_000, max_fee_per_gas: 100_000_000_000, ..t };
+        let v = check(&with_gas(usdc_transfer(FRIEND, 150)), 0).expect("allowed");
+        assert_eq!(v.outflow_usd, 170 * MICROS_PER_USD);
+        assert_eq!(code(check(&with_gas(usdc_transfer(FRIEND, 190)), 0)), RefusalCode::PerTxCapExceeded);
+        assert_eq!(code(check(&with_gas(usdc_transfer(FRIEND, 150)), 340 * MICROS_PER_USD)), RefusalCode::CapExceeded);
+
+        // A bot can't drain the wallet through fees: an empty call with a huge fee is over the cap.
+        let drain =
+            TxEip1559 { gas_limit: 1_000_000, max_fee_per_gas: 1_000_000_000_000, ..tx(FRIEND, U256::ZERO, vec![]) };
+        assert_eq!(code(check(&drain, 0)), RefusalCode::PerTxCapExceeded);
+
+        // Owner-approved requests skip the caps but still record their gas.
+        let p = policy();
+        let v = p.check_owner_approved(Action::Transaction(&with_gas(usdc_transfer(STRANGER, 1000))), &prices());
+        assert_eq!(v.expect("approved").outflow_usd, 1020 * MICROS_PER_USD);
     }
 
     #[test]

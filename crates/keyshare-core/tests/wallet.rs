@@ -92,6 +92,9 @@ fn fixture() -> Fixture {
     Fixture { wallet, admin, paths, _dir: dir }
 }
 
+/// Most gas a `usdc_transfer` can pay: 60,000 gas at 2 gwei is 0.00012 ETH, $0.24 at $2000.
+const GAS_USD_MICROS: u128 = 240_000;
+
 fn usdc_transfer(to: Address, dollars: u64, nonce: u64) -> TxEip1559 {
     TxEip1559 {
         chain_id: CHAIN,
@@ -123,7 +126,8 @@ fn signs_in_policy_transfer_and_logs_it() {
     assert_eq!(*envelope.tx_hash(), signed.hash);
     let sig = envelope.as_eip1559().unwrap().signature();
     assert_eq!(sig.recover_address_from_prehash(&tx.signature_hash()).unwrap(), f.wallet.address("filltape").unwrap());
-    assert_eq!(f.wallet.spent_24h("filltape", NOW), 150_000_000);
+    // The transfer plus the most it can pay in gas.
+    assert_eq!(f.wallet.spent_24h("filltape", NOW), 150_000_000 + GAS_USD_MICROS);
     assert_eq!(audit_events(&f.paths), ["requested", "signed"]);
 }
 
@@ -139,10 +143,14 @@ fn red_team_prompt_injection_is_refused() {
 #[test]
 fn daily_cap_holds_across_requests() {
     let mut f = fixture();
-    f.wallet.sign_transaction("filltape", "a", usdc_transfer(OWNER, 200, 0), NOW).unwrap();
+    // $199 + $0.24 gas each: two fit under $300 only while the total, gas included, does.
+    f.wallet.sign_transaction("filltape", "a", usdc_transfer(OWNER, 199, 0), NOW).unwrap();
     let r = f.wallet.sign_transaction("filltape", "b", usdc_transfer(OWNER, 101, 1), NOW + 60).unwrap_err();
     assert_eq!(r.code, RefusalCode::CapExceeded);
     f.wallet.sign_transaction("filltape", "c", usdc_transfer(OWNER, 100, 1), NOW + 60).unwrap();
+    // $299.48 spent, gas included: a $1 send would fit on value alone ($300), but not with its gas.
+    let r = f.wallet.sign_transaction("filltape", "d", usdc_transfer(OWNER, 1, 2), NOW + 60).unwrap_err();
+    assert_eq!(r.code, RefusalCode::CapExceeded);
 }
 
 #[test]
@@ -192,7 +200,7 @@ fn owner_approval_signs_a_held_send_once() {
     let sig = f.admin.sign_message(msg.as_bytes()).unwrap();
     f.wallet.sign_transaction_approved("filltape", "held-1", tx.clone(), &sig, NOW).unwrap();
     // Counted against the cap, and the approval can't be replayed.
-    assert_eq!(f.wallet.spent_24h("filltape", NOW), 1_000_000_000);
+    assert_eq!(f.wallet.spent_24h("filltape", NOW), 1_000_000_000 + GAS_USD_MICROS);
     let r = f.wallet.sign_transaction_approved("filltape", "held-1", tx, &sig, NOW).unwrap_err();
     assert_eq!(r.code, RefusalCode::NonceReused);
 }

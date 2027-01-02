@@ -421,8 +421,11 @@ async fn caps_hold_across_sends() {
     let s = session(&f.app).await;
     let over = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "200.01"});
     assert_eq!(code(&call(&f.app, s.as_deref(), "send", over).await), "PER_TX_CAP_EXCEEDED");
+    // Exactly the cap plus gas is over the cap: gas counts.
+    let exact = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "200"});
+    assert_eq!(code(&call(&f.app, s.as_deref(), "send", exact).await), "PER_TX_CAP_EXCEEDED");
     for _ in 0..2 {
-        let ok = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "200"});
+        let ok = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "199"});
         assert_ne!(call(&f.app, s.as_deref(), "send", ok).await["isError"], json!(true));
     }
     let last = json!({"chain_id": 11155111, "to": OWNER, "token": USDC, "amount": "101"});

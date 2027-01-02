@@ -53,10 +53,10 @@ A rule with no `chains`, or an empty list, applies to every chain in the bot's `
 - Native value sent.
 - ERC-20 amounts in decoded `transfer` and `approve` calls.
 - For swaps, the larger of the native value sent and the token amount the router can pull.
+- **Gas**, at the most the transaction can pay: `gas_limit × max_fee_per_gas`, priced at the chain's native price. The real fee is usually lower, but the cap counts the worst case, so a bot can't drain the wallet through fees. A send of exactly the per-transaction cap is refused, because its gas takes it over.
 
 What the caps don't count yet:
 
-- **Gas.** Fees are paid from the wallet but not counted.
 - **Other allowlisted functions.** If you allowlist a function Keyshare doesn't decode, only its native value is counted. Allowlist only functions you understand.
 - **Allowlisted typed data.** An EIP-712 order (for example a Seaport or CoW order) that is allowlisted counts as $0.
 
