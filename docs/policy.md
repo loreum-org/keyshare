@@ -53,12 +53,12 @@ A rule with no `chains`, or an empty list, applies to every chain in the bot's `
 - Native value sent.
 - ERC-20 amounts in decoded `transfer` and `approve` calls.
 - For swaps, the larger of the native value sent and the token amount the router can pull.
+- **Signed orders.** An allowlisted EIP-712 order counts what it sells, as set by the rule's `value` (see [Configuration](configuration.md)): a CoW order's sell amount and fee, or every offer item of a Seaport order. Whoever holds the signature can fill the order, so it counts when signed, even if it's never filled. A rule with `value = "none"` counts $0.
 - **Gas**, at the most the transaction can pay: `gas_limit × max_fee_per_gas`, priced at the chain's native price. The real fee is usually lower, but the cap counts the worst case, so a bot can't drain the wallet through fees. A send of exactly the per-transaction cap is refused, because its gas takes it over.
 
 What the caps don't count yet:
 
 - **Other allowlisted functions.** If you allowlist a function Keyshare doesn't decode, only its native value is counted. Allowlist only functions you understand.
-- **Allowlisted typed data.** An EIP-712 order (for example a Seaport or CoW order) that is allowlisted counts as $0.
 
 ## Messages (`sign_message`)
 
@@ -71,6 +71,8 @@ Denied unless a `typed_data_allow` rule matches. A rule matches when:
 - the primary type is the same, and
 - the domain's `verifyingContract` matches the rule, and
 - the domain's chain id is allowed (the rule's `chain_id`, or any of the bot's chains).
+
+A matching order then counts toward the caps by its rule's `value`. Breaking change: every `typed_data_allow` rule must now set `value`, or the policy won't load (the old one stays in force).
 
 A rule that names only the domain `name` matches only domains with no chain id, because any contract can claim any name. Domains with no chain id need `chainless = true`.
 

@@ -58,6 +58,11 @@ pub struct CosignerSettings {
     pub listen: String,
     /// Spend log, version record, audit log and ban marker. Not shared with the bot server.
     pub state_dir: PathBuf,
+    /// Copy of the spend log's head after every write. Put it on another disk: if the state
+    /// folder is restored from a backup or deleted, signing stops instead of the daily totals
+    /// starting over.
+    #[serde(default)]
+    pub spend_anchor: Option<PathBuf>,
     /// Share 2 of the bot's key (`cosigner.share.json` from `threshold-keygen`).
     pub share: PathBuf,
     /// The one bot this co-signer serves. Must be a bot in the signed policy.
@@ -120,8 +125,14 @@ impl CosignerService {
     pub fn open(settings: CosignerSettings) -> Result<Self, String> {
         let dir = &settings.state_dir;
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if let Some(parent) =
+            settings.spend_anchor.as_deref().and_then(|a| a.parent()).filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
         let share = KeyShare::load(&settings.share).map_err(|e| e.to_string())?;
-        let co = LocalCoSigner::new(share, &dir.join("spend.jsonl")).map_err(|e| e.to_string())?;
+        let co = LocalCoSigner::new(share, &dir.join("spend.jsonl"), settings.spend_anchor.clone())
+            .map_err(|e| e.to_string())?;
         let audit = AuditLog::open(dir.join("audit.jsonl")).map_err(|e| e.to_string())?;
         let gate = VersionGate::new(dir.join("policy.state.json"));
         let service = Self {

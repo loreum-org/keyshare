@@ -40,6 +40,7 @@ recipients_allow = []
 #   primary_type = "Order"
 #   verifying_contract = "0x..."   # required; name = "..." alone only works with chainless
 #   chain_id = 11155111            # or chainless = true for domains without a chainId
+#   value = "cow"                  # what it can spend: "cow", "seaport", { fields = { token = "...", amount = "..." } }, or "none"
 # Permits and Hyperliquid user-signed actions are always refused here.
 typed_data_allow = []
 max_slippage_bps = 100         # swaps accept at most 1% below the quote

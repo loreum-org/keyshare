@@ -720,13 +720,14 @@ fn refuse(code: RefusalCode, why: impl Into<String>) -> Refusal {
 }
 
 impl LocalCoSigner {
-    /// `spend_log` must be the co-signer's own file, not the bot server's. Refuses every request
-    /// until [`LocalCoSigner::set_policy`] is called.
-    pub fn new(share: KeyShare, spend_log: &Path) -> Result<Self, ThresholdError> {
+    /// `spend_log` must be the co-signer's own file, not the bot server's. `anchor`, best on
+    /// another disk, catches a restored or deleted spend log (every request is then refused).
+    /// Refuses every request until [`LocalCoSigner::set_policy`] is called.
+    pub fn new(share: KeyShare, spend_log: &Path, anchor: Option<std::path::PathBuf>) -> Result<Self, ThresholdError> {
         if share.index() != 2 {
             return Err(ThresholdError::Mismatch("the co-signer holds share 2".into()));
         }
-        let spend = SpendLog::open(spend_log, None).map_err(|e| ThresholdError::File(e.to_string()))?;
+        let spend = SpendLog::open(spend_log, anchor).map_err(|e| ThresholdError::File(e.to_string()))?;
         let ban_file = spend_log.with_extension("banned");
         let banned = ban_file.exists();
         let state = CoState { policy: None, spend, sessions: HashMap::new(), banned, ban_file };

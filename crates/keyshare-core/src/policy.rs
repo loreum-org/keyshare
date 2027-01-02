@@ -122,6 +122,81 @@ pub struct TypedDataRule {
     pub chain_id: Option<u64>,
     #[serde(default)]
     pub chainless: bool,
+    /// What signing it can spend, counted against the caps. Required, so an order never
+    /// counts as $0 by accident.
+    pub value: TypedDataValue,
+}
+
+/// How an allowlisted EIP-712 payload is valued against the caps.
+///
+/// An order signature lets anyone who holds it move what the order sells, so it is counted as
+/// spent when signed, like a transaction. A token with no price is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum TypedDataValue {
+    /// Moves nothing (a login, an off-chain vote). Counts $0. Only for types you understand.
+    None,
+    /// A CoW Protocol `Order`: `sellAmount + feeAmount` of `sellToken`.
+    Cow,
+    /// A Seaport `OrderComponents`: every `offer` item at its larger of `startAmount` and
+    /// `endAmount`. Native ETH is item type 0; NFTs need a price entry for their contract.
+    Seaport,
+    /// Any order with one token and amount field, e.g. `{ token = "sellToken", amount = "sellAmount" }`.
+    Fields { token: String, amount: String },
+}
+
+fn field<'a>(msg: &'a serde_json::Value, name: &str) -> Result<&'a serde_json::Value, Refusal> {
+    msg.get(name).ok_or_else(|| refuse(RefusalCode::Internal, format!("typed data has no field {name:?}")))
+}
+
+fn field_u256(msg: &serde_json::Value, name: &str) -> Result<U256, Refusal> {
+    let v = field(msg, name)?;
+    let bad = || refuse(RefusalCode::Internal, format!("typed data field {name:?} is not an amount"));
+    match v {
+        serde_json::Value::String(s) => s.parse::<U256>().map_err(|_| bad()),
+        serde_json::Value::Number(n) => n.as_u64().map(U256::from).ok_or_else(bad),
+        _ => Err(bad()),
+    }
+}
+
+fn field_address(msg: &serde_json::Value, name: &str) -> Result<Address, Refusal> {
+    field(msg, name)?
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| refuse(RefusalCode::Internal, format!("typed data field {name:?} is not an address")))
+}
+
+impl TypedDataValue {
+    /// `(token, amount)` pairs the payload can spend. `None` as the token is the native coin.
+    fn spends(&self, msg: &serde_json::Value) -> Result<Vec<(Option<Address>, U256)>, Refusal> {
+        let token = |a: Address| if a.is_zero() { None } else { Some(a) };
+        match self {
+            Self::None => Ok(vec![]),
+            Self::Cow => {
+                // A missing fee is zero; a present one that doesn't parse is refused.
+                let fee = if msg.get("feeAmount").is_none() { U256::ZERO } else { field_u256(msg, "feeAmount")? };
+                let amount = field_u256(msg, "sellAmount")?
+                    .checked_add(fee)
+                    .ok_or_else(|| refuse(RefusalCode::Internal, "order amount overflow"))?;
+                Ok(vec![(token(field_address(msg, "sellToken")?), amount)])
+            }
+            Self::Seaport => {
+                let items = field(msg, "offer")?
+                    .as_array()
+                    .ok_or_else(|| refuse(RefusalCode::Internal, "Seaport offer is not a list"))?;
+                items
+                    .iter()
+                    .map(|item| {
+                        let kind = field_u256(item, "itemType")?;
+                        let amount = field_u256(item, "startAmount")?.max(field_u256(item, "endAmount")?);
+                        let t = field_address(item, "token")?;
+                        Ok((if kind.is_zero() { None } else { Some(t) }, amount))
+                    })
+                    .collect()
+            }
+            Self::Fields { token: t, amount } => Ok(vec![(token(field_address(msg, t)?), field_u256(msg, amount)?)]),
+        }
+    }
 }
 
 impl TypedDataRule {
@@ -396,26 +471,42 @@ impl PlainPolicy {
         Ok(())
     }
 
-    fn check_typed_data(&self, data: &TypedData) -> Result<(), Refusal> {
+    fn check_typed_data(&self, data: &TypedData, prices: &dyn PriceSource) -> Result<UsdMicros, Refusal> {
         if moves_funds(&data.primary_type) {
             return Err(refuse(
                 RefusalCode::DeniedPrimitive,
                 format!("typed data {:?} moves funds outside the caps", data.primary_type),
             ));
         }
-        if let Some(chain) = data.domain.chain_id {
-            let chain = u64::try_from(chain)
-                .map_err(|_| refuse(RefusalCode::ChainNotAllowed, "typed-data chainId out of range"))?;
-            self.check_chain(chain)?;
-        }
-        if self.typed_data_allow.iter().any(|r| r.matches(data)) {
-            Ok(())
-        } else {
-            Err(refuse(
+        let chain = match data.domain.chain_id {
+            Some(chain) => {
+                let chain = u64::try_from(chain)
+                    .map_err(|_| refuse(RefusalCode::ChainNotAllowed, "typed-data chainId out of range"))?;
+                self.check_chain(chain)?;
+                Some(chain)
+            }
+            None => None,
+        };
+        let Some(rule) = self.typed_data_allow.iter().find(|r| r.matches(data)) else {
+            return Err(refuse(
                 RefusalCode::TypedDataNotAllowed,
                 format!("typed data {:?} with this domain is not allowlisted", data.primary_type),
-            ))
+            ));
+        };
+        let spends = rule.value.spends(&data.message).map_err(|r| {
+            refuse(RefusalCode::TypedDataNotAllowed, format!("can't value {:?}: {}", data.primary_type, r.reason))
+        })?;
+        if spends.is_empty() {
+            return Ok(0);
         }
+        let chain = chain.ok_or_else(|| {
+            refuse(RefusalCode::PriceUnavailable, "an order with no chainId in its domain can't be priced")
+        })?;
+        spends.into_iter().try_fold(0, |total: UsdMicros, (token, amount)| {
+            total
+                .checked_add(Self::price(prices, chain, token, amount)?)
+                .ok_or_else(|| refuse(RefusalCode::Internal, "USD value overflow"))
+        })
     }
 }
 
@@ -436,10 +527,7 @@ impl PlainPolicy {
                 Self::check_message(m)?;
                 0
             }
-            Action::TypedData(d) => {
-                self.check_typed_data(d)?;
-                0
-            }
+            Action::TypedData(d) => self.check_typed_data(d, prices)?,
         };
         if approved {
             return Ok(Verdict { outflow_usd });
@@ -528,6 +616,7 @@ mod tests {
             primary_type = "Order"
             verifying_contract = "{ROUTER}"
             chain_id = {CHAIN}
+            value = "cow"
 
             [[contracts_allow]]
             addr = "{USDC}"
@@ -811,7 +900,7 @@ mod tests {
                 },
                 "primaryType": primary,
                 "domain": domain,
-                "message": {"amount": "1"}
+                "message": {"sellToken": USDC.to_string(), "sellAmount": "150000000", "feeAmount": "1000000"}
             }))
             .expect("typed data")
         };
@@ -819,6 +908,23 @@ mod tests {
         let check = |d: &TypedData| p.check(Action::TypedData(d), 0, &prices()).map_err(|r| r.code);
         assert!(check(&make("Order", ok.clone())).is_ok());
         assert_eq!(check(&make("Permit", ok.clone())), Err(RefusalCode::DeniedPrimitive));
+        // The order counts what it sells: 150 USDC plus a 1 USDC fee.
+        let v = p.check(Action::TypedData(&make("Order", ok.clone())), 0, &prices()).expect("allowed");
+        assert_eq!(v.outflow_usd, 151 * MICROS_PER_USD);
+        assert_eq!(
+            p.check(Action::TypedData(&make("Order", ok.clone())), 400 * MICROS_PER_USD, &prices()).unwrap_err().code,
+            RefusalCode::CapExceeded
+        );
+        // A fee that doesn't parse is refused, never counted as zero.
+        let mut bad_fee = make("Order", ok.clone());
+        bad_fee.message["feeAmount"] = serde_json::json!("lots");
+        assert!(p.check(Action::TypedData(&bad_fee), 0, &prices()).is_err());
+        let mut no_fee = make("Order", ok.clone());
+        no_fee.message.as_object_mut().expect("object").remove("feeAmount");
+        assert_eq!(
+            p.check(Action::TypedData(&no_fee), 0, &prices()).expect("allowed").outflow_usd,
+            150 * MICROS_PER_USD
+        );
         assert_eq!(check(&make("HyperliquidTransaction:UsdSend", ok)), Err(RefusalCode::DeniedPrimitive));
         // Same type name, another protocol's contract.
         let other = serde_json::json!({"chainId": CHAIN, "verifyingContract": STRANGER});
@@ -835,6 +941,65 @@ mod tests {
     }
 
     #[test]
+    fn orders_count_what_they_sell() {
+        let order = |value: &str, primary: &str, message: serde_json::Value| -> (PlainPolicy, TypedData) {
+            let p: PlainPolicy = toml::from_str(&format!(
+                r#"
+                chains = [{CHAIN}]
+                per_tx_cap_usd = 200
+                daily_cap_usd = 500
+                [[typed_data_allow]]
+                primary_type = "{primary}"
+                verifying_contract = "{ROUTER}"
+                value = {value}
+                "#
+            ))
+            .expect("policy");
+            let d: TypedData = serde_json::from_value(serde_json::json!({
+                "types": {"EIP712Domain": [{"name": "chainId", "type": "uint256"}, {"name": "verifyingContract", "type": "address"}]},
+                "primaryType": primary,
+                "domain": {"chainId": CHAIN, "verifyingContract": ROUTER},
+                "message": message,
+            }))
+            .expect("typed data");
+            (p, d)
+        };
+        let check = |(p, d): (PlainPolicy, TypedData)| p.check(Action::TypedData(&d), 0, &prices());
+
+        // Seaport: each offer item at the larger of its start and end amounts.
+        let seaport = serde_json::json!({"offer": [
+            {"itemType": 0, "token": Address::ZERO.to_string(), "identifierOrCriteria": "0", "startAmount": eth(10).to_string(), "endAmount": eth(20).to_string()},
+            {"itemType": 1, "token": USDC.to_string(), "identifierOrCriteria": "0", "startAmount": "5000000", "endAmount": "5000000"},
+        ]});
+        let v = check(order("\"seaport\"", "OrderComponents", seaport)).expect("allowed");
+        assert_eq!(v.outflow_usd, 45 * MICROS_PER_USD, "0.02 ETH at $2000 plus 5 USDC");
+        // An NFT with no price entry can't be valued.
+        let nft = serde_json::json!({"offer": [{"itemType": 2, "token": STRANGER.to_string(), "identifierOrCriteria": "7", "startAmount": "1", "endAmount": "1"}]});
+        assert_eq!(
+            check(order("\"seaport\"", "OrderComponents", nft)).unwrap_err().code,
+            RefusalCode::PriceUnavailable
+        );
+
+        // Named fields.
+        let fields = r#"{ fields = { token = "asset", amount = "qty" } }"#;
+        let msg = serde_json::json!({"asset": USDC.to_string(), "qty": "250000000"});
+        assert_eq!(check(order(fields, "Order", msg)).unwrap_err().code, RefusalCode::PerTxCapExceeded);
+        // A missing field is refused, not counted as $0.
+        let msg = serde_json::json!({"asset": USDC.to_string()});
+        assert_eq!(check(order(fields, "Order", msg)).unwrap_err().code, RefusalCode::TypedDataNotAllowed);
+
+        // "none" is the owner saying it moves nothing.
+        assert_eq!(check(order("\"none\"", "Login", serde_json::json!({}))).expect("allowed").outflow_usd, 0);
+
+        // A rule without `value` doesn't load.
+        let missing = format!(
+            "chains = [{CHAIN}]\nper_tx_cap_usd = 1\ndaily_cap_usd = 1\n[[typed_data_allow]]\nprimary_type = \"Order\"\nverifying_contract = \"{ROUTER}\"\n"
+        );
+        let err = toml::from_str::<PlainPolicy>(&missing).unwrap_err().to_string();
+        assert!(err.contains("value"), "{err}");
+    }
+
+    #[test]
     fn name_only_rule_needs_chainless() {
         let rule = |chainless| TypedDataRule {
             primary_type: "Order".into(),
@@ -842,6 +1007,7 @@ mod tests {
             name: Some("Exchange".into()),
             chain_id: None,
             chainless,
+            value: TypedDataValue::None,
         };
         let data = |domain: serde_json::Value| -> TypedData {
             serde_json::from_value(serde_json::json!({

@@ -41,6 +41,7 @@ fn policy(per_tx: u64, daily: u64) -> PlainPolicy {
         [[typed_data_allow]]
         primary_type = "Order"
         verifying_contract = "{EXCHANGE}"
+        value = "none"
         "#
     ))
     .unwrap()
@@ -69,7 +70,7 @@ fn cosigner(
         prices: Box::new(prices()),
         admins: admins.to_vec(),
     };
-    let co = LocalCoSigner::new(share.clone(), &dir.join("cosigner.spend.jsonl")).unwrap();
+    let co = LocalCoSigner::new(share.clone(), &dir.join("cosigner.spend.jsonl"), None).unwrap();
     co.set_policy(policy);
     Arc::new(co)
 }

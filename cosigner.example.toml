@@ -6,6 +6,7 @@
 [cosigner]
 listen = "0.0.0.0:9090"          # PORT in the environment overrides this
 state_dir = "./cosigner-state"   # its own spend log, audit log and policy version record
+spend_anchor = "/mnt/other-disk/cosigner.anchor.json"  # on another disk: a wiped or restored state_dir stops signing
 share = "./cosigner.share.json"  # from `keyshare-mcp threshold-keygen`; delete it from the bot host
 bot = "filltape"                 # the bot in the signed policy this co-signer serves
 

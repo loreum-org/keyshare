@@ -115,6 +115,7 @@ The bot's spending rules. [Policy](policy.md) explains how each is applied.
 | `name` | The domain name. On its own it is only accepted for domains with no chain id, because any contract can claim any name. |
 | `chain_id` | Required chain. Default: any of the bot's chains. |
 | `chainless` | Set to `true` to allow domains that have no chain id. |
+| `value` | Required. What signing it can spend, counted against the caps: `"cow"` (a CoW `Order`: `sellAmount + feeAmount` of `sellToken`), `"seaport"` (every `offer` item of a Seaport `OrderComponents`, at the larger of `startAmount` and `endAmount`), `{ fields = { token = "...", amount = "..." } }` for any order with one token and amount field, or `"none"` for payloads that move nothing (a login). A token with no price is refused. |
 
 ### `[bots.<name>.modules]`
 

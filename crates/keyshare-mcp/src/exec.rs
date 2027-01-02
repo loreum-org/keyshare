@@ -10,7 +10,7 @@ use alloy::consensus::TxEip1559;
 use alloy::primitives::{Address, B256, Signature};
 use keyshare_core::approval::{self, Decision};
 use keyshare_core::audit::AuditEvent;
-use keyshare_core::policy::{TypedDataRule, Verdict};
+use keyshare_core::policy::{TypedDataRule, TypedDataValue, Verdict};
 use keyshare_core::price::{MICROS_PER_USD, PriceEntry, UsdMicros};
 use keyshare_core::{Action, Refusal, RefusalCode, Signer, Wallet};
 use keyshare_module::{Grant, ModuleView, authorize_typed};
@@ -94,6 +94,8 @@ pub struct Executor {
     /// Keyed by the caller-scoped request id. In memory: a restart drops held requests, which
     /// then never sign.
     requests: Mutex<HashMap<String, Request>>,
+    /// When each request finished (signed and sent, or refused), so finished ones expire.
+    finished: Mutex<FinishedIndex>,
     hold_secs: u64,
     /// In-process co-signers of threshold bots. Each gets every newly loaded policy.
     cosigners: CoSigners,
@@ -134,6 +136,48 @@ fn releases_request_id(state: &RequestState, t: u64) -> bool {
     }
 }
 
+/// Finished requests (broadcast or refused) are kept this long for status lookups, then dropped.
+/// A signed request id still can't be reused after that: the spend log refuses it.
+const FINISHED_TTL_SECS: u64 = 24 * 3600;
+/// At most this many finished requests are kept in memory; the oldest go first.
+const MAX_FINISHED: usize = 10_000;
+
+fn is_finished(state: &RequestState) -> bool {
+    matches!(state, RequestState::Broadcast { .. } | RequestState::Refused { .. })
+}
+
+/// Finished request keys in the order they finished.
+#[derive(Default)]
+struct FinishedIndex {
+    order: std::collections::VecDeque<(u64, String)>,
+    /// When each key last finished, so an id that finished again later isn't dropped early.
+    latest: HashMap<String, u64>,
+}
+
+impl FinishedIndex {
+    fn push(&mut self, t: u64, key: &str) {
+        self.order.push_back((t, key.to_string()));
+        self.latest.insert(key.to_string(), t);
+    }
+
+    /// Keys to drop at time `t`: finished more than the TTL ago, or past the size limit.
+    fn expire(&mut self, t: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Some((at, _)) = self.order.front() {
+            if at.saturating_add(FINISHED_TTL_SECS) > t && self.order.len() <= MAX_FINISHED {
+                break;
+            }
+            if let Some((at, k)) = self.order.pop_front()
+                && self.latest.get(&k) == Some(&at)
+            {
+                self.latest.remove(&k);
+                out.push(k);
+            }
+        }
+        out
+    }
+}
+
 /// Request ids are namespaced per caller so one bot can't burn another's ids.
 pub fn scoped(caller: &str, id: &str) -> String {
     format!("{caller}:{id}")
@@ -151,6 +195,7 @@ impl Executor {
             last_rejected: Mutex::new(None),
             send_lock: tokio::sync::Mutex::new(()),
             requests: Mutex::new(HashMap::new()),
+            finished: Mutex::new(FinishedIndex::default()),
             hold_secs,
             cosigners: CoSigners::new(),
         }
@@ -314,10 +359,22 @@ impl Executor {
     /// A broadcast request keeps its tx hash: nothing later overwrites it, so `tx_status` never
     /// tells a bot that a transaction on chain was refused.
     fn set_state(&self, key: &str, req: Request) {
-        if let Ok(mut map) = self.requests.lock()
-            && !matches!(map.get(key).map(|r| &r.state), Some(RequestState::Broadcast { .. }))
-        {
-            map.insert(key.to_string(), req);
+        let t = now();
+        let finished = is_finished(&req.state);
+        let Ok(mut map) = self.requests.lock() else { return };
+        if matches!(map.get(key).map(|r| &r.state), Some(RequestState::Broadcast { .. })) {
+            return;
+        }
+        map.insert(key.to_string(), req);
+        let Ok(mut index) = self.finished.lock() else { return };
+        if finished {
+            index.push(t, key);
+        }
+        for k in index.expire(t) {
+            // Only if it's still finished: the id may have been retried and be waiting again.
+            if map.get(&k).is_some_and(|r| is_finished(&r.state)) {
+                map.remove(&k);
+            }
         }
     }
 
@@ -674,6 +731,7 @@ fn hyperliquid_grant() -> Grant {
             name: Some("Exchange".into()),
             chain_id: Some(1337),
             chainless: false,
+            value: TypedDataValue::None,
         }],
     }
 }
@@ -806,5 +864,32 @@ impl keyshare_uniswap::SwapHost for Executor {
             return Ok(Err(refusal(id, &r)));
         }
         Executor::submit(self, caller, id, tx, dry_run).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_requests_expire_by_age_and_count() {
+        let mut idx = FinishedIndex::default();
+        idx.push(100, "a");
+        idx.push(200, "b");
+        assert!(idx.expire(100 + FINISHED_TTL_SECS - 1).is_empty());
+        assert_eq!(idx.expire(100 + FINISHED_TTL_SECS), vec!["a".to_string()]);
+        assert_eq!(idx.expire(200 + FINISHED_TTL_SECS), vec!["b".to_string()]);
+
+        for i in 0..=MAX_FINISHED {
+            idx.push(1, &i.to_string());
+        }
+        assert_eq!(idx.expire(1), vec!["0".to_string()], "oldest goes first past the limit");
+
+        // An id that finished again later expires from its later time.
+        let mut idx = FinishedIndex::default();
+        idx.push(100, "a");
+        idx.push(500, "a");
+        assert!(idx.expire(100 + FINISHED_TTL_SECS).is_empty());
+        assert_eq!(idx.expire(500 + FINISHED_TTL_SECS), vec!["a".to_string()]);
     }
 }

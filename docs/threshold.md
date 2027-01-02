@@ -47,6 +47,7 @@ Write `cosigner.toml` (see `cosigner.example.toml`):
 [cosigner]
 listen = "0.0.0.0:9090"
 state_dir = "./cosigner-state"
+spend_anchor = "/mnt/backup-disk/cosigner.anchor.json"   # another disk: a wiped or restored state_dir stops signing
 share = "./cosigner.share.json"
 bot = "filltape"
 client_token_sha256 = "0x…"          # from new-token
@@ -76,7 +77,7 @@ At start the bot server asks the co-signer which address and policy it holds. A 
 
 **On Railway** (or any Docker host), run a second service from the same image with these variables: `KEYSHARE_COSIGNER_TOML` (the config above, with `share = "/data/cosigner.share.json"`, `policy = "/data/policy.toml"` and `state_dir = "/data/cosigner-state"`), `KEYSHARE_COSIGNER_SHARE` (the contents of `cosigner.share.json`; written once to the volume with mode 0600) and `KEYSHARE_POLICY` / `KEYSHARE_POLICY_SIG`. Give it its own volume. Remove `KEYSHARE_COSIGNER_SHARE` after the first start, since the share is then on the volume. For two-machine key generation set `KEYSHARE_COSIGNER_KEYGEN=1` instead of `KEYSHARE_COSIGNER_SHARE`: on first start the service waits for the bot server's `threshold-keygen`, writes share 2 to the volume, then serves.
 
-What the co-signer keeps in its `state_dir`: its own spend log (daily totals), audit log (every request and its outcome), policy version record, and a ban marker if it ever catches the bot side cheating.
+What the co-signer keeps in its `state_dir`: its own spend log (daily totals), audit log (every request and its outcome), policy version record, and a ban marker if it ever catches the bot side cheating. Set `spend_anchor` to a file on another disk: if the state folder is deleted or restored from an old backup, the co-signer refuses to sign (`COUNTER_BEHIND_ANCHOR`) instead of starting its totals over. Wiping the bot server's state doesn't reset anything either, because the co-signer keeps its own totals. Resetting a threshold bot's history takes wiping both machines and the anchor.
 
 ## Co-signer inside the bot server (testnet only)
 
