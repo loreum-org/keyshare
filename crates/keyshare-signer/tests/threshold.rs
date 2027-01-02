@@ -266,3 +266,55 @@ fn share_files_round_trip_privately() {
     assert!(bot.save_new(&path).is_err());
     assert_eq!(KeyShare::load(&path).unwrap().address(), bot.address());
 }
+
+/// Two-machine key generation, with every message passed through JSON as it would be over HTTP.
+#[test]
+fn two_party_keygen_over_json_gives_matching_shares() {
+    use keyshare_signer::threshold::{BotKeygen, CosignerKeygen};
+    fn wire<T: serde::Serialize + serde::de::DeserializeOwned>(m: T) -> T {
+        serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap()
+    }
+    let (mut bot, hello) = BotKeygen::start();
+    let (mut co, r1) = CosignerKeygen::hello(wire(hello)).unwrap();
+    let r2 = co.round2(wire(bot.round2(wire(r1)).unwrap())).unwrap();
+    let (co_share, r3) = co.finish(wire(bot.round3(wire(r2)).unwrap())).unwrap();
+    let bot_share = bot.finish(wire(r3)).unwrap();
+    assert_eq!(bot_share.address(), co_share.address());
+    assert_eq!((bot_share.index(), co_share.index()), (1, 2));
+
+    // The shares sign together.
+    let dir = tempfile::tempdir().unwrap();
+    let co_signer = cosigner(&co_share, dir.path(), 200, 300, 1, &[]);
+    let signer = ThresholdSigner::new(bot_share, co_signer).unwrap();
+    let mut w = wallet(&dir.path().join("state"), signer, 200, 1, &[]);
+    w.sign_transaction(BOT, "a", send(10, 0), NOW).unwrap();
+}
+
+#[test]
+fn keygen_refuses_mixed_sessions_replays_and_swapped_proofs() {
+    use keyshare_signer::threshold::{BotKeygen, CosignerKeygen, KeygenRound3};
+    let run_to_round3 = || {
+        let (mut bot, hello) = BotKeygen::start();
+        let (mut co, r1) = CosignerKeygen::hello(hello).unwrap();
+        let round2 = bot.round2(r1).unwrap();
+        let r2 = co.round2(round2.clone()).unwrap();
+        // Round 2 can't be sent twice.
+        assert!(co.round2(round2).is_err());
+        let round3 = bot.round3(r2).unwrap();
+        (co, round3)
+    };
+    let (co_a, round3_a) = run_to_round3();
+    let (co_b, round3_b) = run_to_round3();
+
+    // Session B's message sent to session A's co-signer.
+    assert!(co_a.finish(round3_b.clone()).is_err());
+
+    // Session B's message carrying a proof from another key: the commitment doesn't open.
+    let (_, other) = run_to_round3();
+    let mut forged = serde_json::to_value(&round3_b).unwrap();
+    forged["proof"] = serde_json::to_value(&other).unwrap()["proof"].clone();
+    let forged: KeygenRound3 = serde_json::from_value(forged).unwrap();
+    let err = co_b.finish(forged).err().expect("forged proof refused");
+    assert!(err.to_string().to_lowercase().contains("proof"), "{err}");
+    drop(round3_a);
+}

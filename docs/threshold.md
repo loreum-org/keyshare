@@ -9,6 +9,20 @@ Every signature takes both. The co-signer is sent the whole request (the transac
 
 ## Making the key
 
+**On two machines (recommended).** Each side makes and keeps its own share, so share 2 is never on the bot server, not even at setup. Set up the co-signer's `cosigner.toml` and the bot's `[bots.<bot>.threshold]` section with `cosigner_url` as in the next section, then:
+
+```sh
+# co-signer machine: waits for the bot server, writes `share` from cosigner.toml, exits
+keyshare-mcp cosigner-keygen cosigner.toml
+
+# bot server: runs key generation with it and writes `share` from the bot's config
+FILLTAPE_COSIGNER_TOKEN=… keyshare-mcp threshold-keygen keyshare.toml filltape
+```
+
+Both print the same address. Then start `cosigner-serve` on the co-signer and `serve` on the bot server. The two sides exchange three rounds over the same authenticated HTTPS connection signing uses; nothing either side sends is enough to rebuild the other side's share. Neither command overwrites an existing share file. If the bot side fails after the co-signer finished, delete the co-signer's new share and run both again (nothing was funded yet).
+
+**On one machine (testnet).** Both shares in one folder; move share 2 away right after:
+
 ```sh
 keyshare-mcp threshold-keygen ./keys      # writes keys/share.json and keys/cosigner.share.json
 ```
@@ -21,7 +35,7 @@ There are two ways to run the co-signer.
 
 The co-signer runs as its own service, `keyshare-mcp cosigner-serve`, on a different machine from the bot server. The bot server never has share 2.
 
-**1. Co-signer machine.** Copy `keys/cosigner.share.json` there, then delete it from the machine where you made the key. Also copy the signed policy (`policy.toml` and `policy.toml.sig`). Make a token:
+**1. Co-signer machine.** If you made the key on one machine, copy `keys/cosigner.share.json` there, then delete it from the machine where you made the key (with two-machine key generation it is already there). Also copy the signed policy (`policy.toml` and `policy.toml.sig`). Make a token:
 
 ```sh
 keyshare-mcp new-token        # token goes to the bot server; credential_sha256 goes below
@@ -60,7 +74,7 @@ At start the bot server asks the co-signer which address and policy it holds. A 
 
 **Policy updates.** Sign the new version once, then copy `policy.toml` and `.sig` to both machines. Each one checks the owner's signature itself and reloads within a few seconds. Until both have the new version, signing is refused (`POLICY_MISMATCH`). This is safe, just briefly unavailable.
 
-**On Railway** (or any Docker host), run a second service from the same image with these variables: `KEYSHARE_COSIGNER_TOML` (the config above, with `share = "/data/cosigner.share.json"`, `policy = "/data/policy.toml"` and `state_dir = "/data/cosigner-state"`), `KEYSHARE_COSIGNER_SHARE` (the contents of `cosigner.share.json`; written once to the volume with mode 0600) and `KEYSHARE_POLICY` / `KEYSHARE_POLICY_SIG`. Give it its own volume. Remove `KEYSHARE_COSIGNER_SHARE` after the first start, since the share is then on the volume.
+**On Railway** (or any Docker host), run a second service from the same image with these variables: `KEYSHARE_COSIGNER_TOML` (the config above, with `share = "/data/cosigner.share.json"`, `policy = "/data/policy.toml"` and `state_dir = "/data/cosigner-state"`), `KEYSHARE_COSIGNER_SHARE` (the contents of `cosigner.share.json`; written once to the volume with mode 0600) and `KEYSHARE_POLICY` / `KEYSHARE_POLICY_SIG`. Give it its own volume. Remove `KEYSHARE_COSIGNER_SHARE` after the first start, since the share is then on the volume. For two-machine key generation set `KEYSHARE_COSIGNER_KEYGEN=1` instead of `KEYSHARE_COSIGNER_SHARE`: on first start the service waits for the bot server's `threshold-keygen`, writes share 2 to the volume, then serves.
 
 What the co-signer keeps in its `state_dir`: its own spend log (daily totals), audit log (every request and its outcome), policy version record, and a ban marker if it ever catches the bot side cheating.
 
@@ -129,7 +143,7 @@ Speed in a release build: key generation about 1 second, each signature about 10
 
 ## Trying it on a local chain
 
-`scripts/anvil-threshold-test.sh` runs the whole thing on [Anvil](https://getfoundry.sh) in about ten seconds, with nothing to fund by hand. It makes a key, moves share 2 into a separate co-signer folder, signs a policy (a $20 per-send cap, one allowed recipient), and starts `cosigner-serve` and `serve` as two processes. Then it funds the threshold address and sends through the bot server as an AI client would. One $5 send lands, signed by both shares. Sends over the cap, exactly at the cap (gas takes it over) and to a stranger are refused. It checks the chain shows the transaction from the threshold address and prints `PASS`.
+`scripts/anvil-threshold-test.sh` runs the whole thing on [Anvil](https://getfoundry.sh) in about ten seconds, with nothing to fund by hand. It signs a policy (a $20 per-send cap, one allowed recipient), makes the key with `cosigner-keygen` and `threshold-keygen` (each side writes only its own share), and starts `cosigner-serve` and `serve` as two processes. Then it funds the threshold address and sends through the bot server as an AI client would. One $5 send lands, signed by both shares. Sends over the cap, exactly at the cap (gas takes it over) and to a stranger are refused. It checks the chain shows the transaction from the threshold address and prints `PASS`.
 
 ```sh
 cargo build --release -p keyshare-mcp
@@ -140,5 +154,5 @@ It uses Anvil's public dev keys and throws everything away in `./anvil-test`.
 
 ## What's next
 
-- **Key generation across two machines**, so share 2 never touches the bot host, even at setup.
+- **Refresh across two machines.** `threshold-refresh` still needs both shares in one place.
 - **2-of-3** (bot, co-signer, owner backup) as in the [design](design.md).

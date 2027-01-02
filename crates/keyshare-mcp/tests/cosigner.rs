@@ -270,3 +270,56 @@ fn cosigner_url_must_be_https_off_loopback() {
     assert!(cosigner::check_url("http://cosigner.example.com").is_err());
     assert!(cosigner::check_url("ftp://cosigner.example.com").is_err());
 }
+
+/// Key generation over HTTP: each side writes only its own share, and the pair signs.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_machine_keygen_then_sign() {
+    use keyshare_mcp::cosigner::KeygenService;
+    let dir = tempfile::tempdir().unwrap();
+    let co_dir = dir.path().join("co");
+    let settings = |share: PathBuf| CosignerSettings {
+        listen: "127.0.0.1:0".into(),
+        state_dir: co_dir.join("state"),
+        share,
+        bot: "bot".into(),
+        client_token_sha256: token_hash(TOKEN),
+        policy: co_dir.join("policy.toml"),
+        policy_signers: vec![testing::owner().address()],
+        admin_keys: vec![],
+        policy_reload_secs: Some(0),
+    };
+    let co_share_path = co_dir.join("keys/cosigner.share.json");
+    let keygen = Arc::new(KeygenService::open(&settings(co_share_path.clone())).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, cosigner::keygen_app(keygen.clone())).into_future());
+
+    // A wrong token is refused before any key material is exchanged.
+    let err = cosigner::remote_keygen(&url, "nope").await.unwrap_err();
+    assert!(err.contains("401"), "{err}");
+    assert!(!co_share_path.exists());
+
+    let bot_share = cosigner::remote_keygen(&url, TOKEN).await.unwrap();
+    assert_eq!(keygen.finished().await, bot_share.address());
+    let co_share = KeyShare::load(&co_share_path).unwrap();
+    assert_eq!(co_share.address(), bot_share.address());
+    assert_eq!((bot_share.index(), co_share.index()), (1, 2));
+
+    // The service is done; it won't run a second key generation.
+    assert!(cosigner::remote_keygen(&url, TOKEN).await.unwrap_err().contains("409"));
+    // And a new one refuses to start over an existing share.
+    assert!(KeygenService::open(&settings(co_share_path.clone())).is_err());
+
+    // The pair signs through the co-signer service.
+    let bot_dir = dir.path().join("bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    bot_share.save(&bot_dir.join("share.json")).unwrap();
+    let config = bot_config(&bot_dir, "state", "http://127.0.0.1:1", 1000);
+    let co = start_cosigner(&dir.path().join("co-serve"), &co_share, &config.server.policy).await;
+    let config = Config::load(&rewrite_url(&bot_dir, &co.url)).unwrap();
+    let exec = keyshare_mcp::build(&config, env).await.unwrap();
+    let raw = sign(&exec, "a", send(10, 0)).await.unwrap();
+    let env = TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
+    let sig = *env.as_eip1559().unwrap().signature();
+    assert_eq!(sig.recover_address_from_prehash(&send(10, 0).signature_hash()).unwrap(), bot_share.address());
+}

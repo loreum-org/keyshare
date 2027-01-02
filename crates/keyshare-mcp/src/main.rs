@@ -13,6 +13,8 @@ const USAGE: &str = "\
 usage:
   keyshare-mcp serve <config.toml>             run the connector
   keyshare-mcp cosigner-serve <cosigner.toml>  run a threshold bot's co-signer as its own service
+  keyshare-mcp cosigner-keygen <cosigner.toml> on the co-signer's machine: wait for the bot server's
+                                               threshold-keygen, write share 2 to `share`, and exit
   keyshare-mcp new-token                       print a bot token and its sha256 for the config
   keyshare-mcp freeze <config.toml> [bot]      kill switch on (all bots, or one)
   keyshare-mcp unfreeze <config.toml> [bot]    kill switch off
@@ -28,8 +30,12 @@ usage:
   keyshare-mcp policy-migrate <old-config.toml> <new-config.toml> <policy.toml>
                                                split an old config with inline rules into a config
                                                and an unsigned version-1 policy
-  keyshare-mcp threshold-keygen <dir>          new 2-of-2 threshold key: writes <dir>/share.json and
-                                               <dir>/cosigner.share.json and prints the address
+  keyshare-mcp threshold-keygen <config.toml> <bot>
+                                               new 2-of-2 key generated with the bot's co-signer
+                                               service (cosigner_url): each machine makes and keeps
+                                               its own share; writes the bot's `share`
+  keyshare-mcp threshold-keygen <dir>          both shares on this machine (testnet): writes
+                                               <dir>/share.json and <dir>/cosigner.share.json
   keyshare-mcp threshold-refresh <share.json> <cosigner.share.json>
                                                re-randomize both shares in place; same address";
 
@@ -39,6 +45,8 @@ async fn main() -> ExitCode {
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["serve", path] => serve(PathBuf::from(path)).await,
         ["cosigner-serve", path] => cosigner_serve(Path::new(path)).await,
+        ["cosigner-keygen", path] => cosigner_keygen(Path::new(path)).await,
+        ["threshold-keygen", config, bot] => remote_keygen(Path::new(config), bot).await,
         ["new-token"] => {
             let (token, hash) = new_token();
             println!("token:             {token}\ncredential_sha256: \"{hash}\"");
@@ -79,11 +87,7 @@ async fn cosigner_serve(path: &Path) -> Result<()> {
     if let Some(p) = info.policy {
         eprintln!("policy version {} ({})", p.version, p.hash);
     }
-    let port = std::env::var("PORT").ok();
-    let listen = match port.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => format!("0.0.0.0:{p}"),
-        None => svc.listen().to_string(),
-    };
+    let listen = listen_addr(svc.listen());
     cosigner::spawn_reload(svc.clone());
     let listener = tokio::net::TcpListener::bind(&listen).await?;
     eprintln!("listening on {}", listener.local_addr()?);
@@ -92,6 +96,83 @@ async fn cosigner_serve(path: &Path) -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    Ok(())
+}
+
+fn listen_addr(configured: &str) -> String {
+    match std::env::var("PORT").ok().as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("0.0.0.0:{p}"),
+        None => configured.to_string(),
+    }
+}
+
+async fn cosigner_keygen(path: &Path) -> Result<()> {
+    use keyshare_mcp::cosigner::{self, CosignerConfig, KeygenService};
+    let config = CosignerConfig::load(path)?;
+    let svc = Arc::new(KeygenService::open(&config.cosigner)?);
+    let listener = tokio::net::TcpListener::bind(listen_addr(&config.cosigner.listen)).await?;
+    eprintln!(
+        "waiting for key generation from bot {} on {} (run `keyshare-mcp threshold-keygen <config.toml> {}` on the bot server)",
+        config.cosigner.bot,
+        listener.local_addr()?,
+        config.cosigner.bot
+    );
+    let done = svc.clone();
+    let share_path = config.cosigner.share.clone();
+    axum::serve(listener, cosigner::keygen_app(svc))
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                a = done.finished() => {
+                    // Let the last answer reach the bot before the listener closes.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    eprintln!("address: {a}\nco-signer share written to {}", share_path.display());
+                }
+                _ = tokio::signal::ctrl_c() => {}
+            }
+        })
+        .await?;
+    if !config.cosigner.share.exists() {
+        return Err("stopped before key generation finished; no share written".into());
+    }
+    eprintln!("start the co-signer with: keyshare-mcp cosigner-serve {}", path.display());
+    Ok(())
+}
+
+async fn remote_keygen(path: &Path, bot: &str) -> Result<()> {
+    let config = Config::load(path)?;
+    let t = config
+        .bots
+        .get(bot)
+        .ok_or_else(|| format!("no bot {bot:?} in {}", path.display()))?
+        .threshold
+        .clone()
+        .ok_or_else(|| format!("bot {bot} has no [bots.{bot}.threshold] section"))?;
+    let (url, token_env) = match (&t.cosigner_url, &t.cosigner_token_env) {
+        (Some(u), Some(e)) => (u.clone(), e.clone()),
+        _ => {
+            return Err(
+                format!("bot {bot} needs cosigner_url and cosigner_token_env for two-machine key generation").into()
+            );
+        }
+    };
+    if t.share.exists() {
+        return Err(format!("{} already exists; key generation never replaces a share", t.share.display()).into());
+    }
+    let token = std::env::var(&token_env).map_err(|_| format!("set {token_env} to the co-signer's token"))?;
+    eprintln!("generating a key with the co-signer at {url}...");
+    let share = keyshare_mcp::cosigner::remote_keygen(&url, &token).await?;
+    if let Err(e) = share.save_new(&t.share) {
+        return Err(format!(
+            "{e}. The co-signer has already saved its half of {}: delete its share file and run both commands again",
+            share.address()
+        )
+        .into());
+    }
+    println!(
+        "address: {}\nbot share written to {}\nThe co-signer wrote its own share; this machine never saw it.",
+        share.address(),
+        t.share.display()
+    );
     Ok(())
 }
 

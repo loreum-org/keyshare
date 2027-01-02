@@ -19,13 +19,7 @@ anvil --silent > anvil.log 2>&1 & PIDS=$!
 trap 'kill $PIDS 2>/dev/null || true' EXIT
 sleep 2
 
-# 1. Key: bot share stays in bot/, co-signer share moves to co/.
-"$BIN" threshold-keygen "$W/bot" > keygen.txt
-mv bot/cosigner.share.json co/
-ADDR=$(awk '/^address:/ {print $2}' keygen.txt)
-echo "threshold address: $ADDR"
-
-# 2. Signed policy, one copy per side.
+# 1. Signed policy, one copy per side.
 cat > bot/policy.toml <<EOF
 version = 1
 [[prices]]
@@ -43,12 +37,13 @@ export OWNER_KEY
 OWNER=$(cast wallet address "$OWNER_KEY")
 cp bot/policy.toml bot/policy.toml.sig co/
 
-# 3. Tokens: one for the AI client -> bot server, one for bot server -> co-signer.
+# 2. Tokens: one for the AI client -> bot server, one for bot server -> co-signer.
 BOT_TOKEN=$("$BIN" new-token | awk '/^token:/ {print $2}')
 BOT_HASH=0x$(printf %s "$BOT_TOKEN" | sha256sum | cut -d' ' -f1)
 CO_TOKEN=$("$BIN" new-token | awk '/^token:/ {print $2}')
 CO_HASH=0x$(printf %s "$CO_TOKEN" | sha256sum | cut -d' ' -f1)
 
+# 3. Configs.
 cat > co/cosigner.toml <<EOF
 [cosigner]
 listen = "127.0.0.1:9090"
@@ -77,18 +72,33 @@ cosigner_url = "http://127.0.0.1:9090"
 cosigner_token_env = "COSIGNER_TOKEN"
 EOF
 
-# 4. Start the co-signer, then the bot server.
+# 4. Key, made by both sides together: each writes only its own share (two-machine key
+# generation, here on one host). KEYSHARE_ONE_MACHINE_KEYGEN=1 uses the one-machine command.
+if [ "${KEYSHARE_ONE_MACHINE_KEYGEN:-}" = 1 ]; then
+  "$BIN" threshold-keygen "$W/bot" > keygen.txt
+  mv bot/cosigner.share.json co/
+else
+  "$BIN" cosigner-keygen co/cosigner.toml > co-keygen.log 2>&1 & KG=$!
+  sleep 1
+  COSIGNER_TOKEN=$CO_TOKEN "$BIN" threshold-keygen bot/keyshare.toml tss > keygen.txt
+  wait $KG
+fi
+ADDR=$(awk '/^address:/ {print $2}' keygen.txt)
+echo "threshold address: $ADDR"
+[ ! -f bot/cosigner.share.json ] && echo "bot folder holds only share 1"
+
+# 5. Start the co-signer, then the bot server.
 "$BIN" cosigner-serve co/cosigner.toml > co.log 2>&1 & PIDS="$PIDS $!"
 sleep 1
 COSIGNER_TOKEN=$CO_TOKEN "$BIN" serve bot/keyshare.toml > bot.log 2>&1 & PIDS="$PIDS $!"
 sleep 2
 grep -h "co-signer\|bot tss" co.log bot.log
 
-# 5. Fund the threshold address.
+# 6. Fund the threshold address.
 cast send -q --rpc-url $RPC --private-key $FUNDER_KEY "$ADDR" --value 1ether
 echo "funded: $(cast balance --ether --rpc-url $RPC "$ADDR") ETH"
 
-# 6. Ask the bot server to send, as an AI client would (MCP over HTTP).
+# 7. Ask the bot server to send, as an AI client would (MCP over HTTP).
 U=http://127.0.0.1:8080/mcp; A="Authorization: Bearer $BOT_TOKEN"
 J='Content-Type: application/json'; ACC='Accept: application/json, text/event-stream'
 S=$(curl -s -D - -o /dev/null -H "$A" -H "$J" -H "$ACC" $U \
@@ -112,7 +122,7 @@ call $RECIPIENT 0.008 | grep -o '"code":"[A-Z_]*"' | head -1
 echo "--- send to a stranger: must be refused"
 call 0x000000000000000000000000000000000000dEaD 0.001 | grep -o '"code":"[A-Z_]*"' | head -1
 
-# 7. Check the chain.
+# 8. Check the chain.
 sleep 2
 FROM=$(cast tx --rpc-url $RPC "$HASH" from)
 STATUS=$(cast receipt --rpc-url $RPC "$HASH" status)
