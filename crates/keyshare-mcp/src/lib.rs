@@ -62,6 +62,12 @@ async fn check_remote_cosigners(
                     r.bot, info.address, r.address
                 ));
             }
+            Ok(info) if info.bot != r.bot => {
+                return Err(format!(
+                    "bot {}: the co-signer at its cosigner_url serves bot {:?}; set `bot = \"{}\"` in its cosigner.toml",
+                    r.bot, info.bot, r.bot
+                ));
+            }
             Ok(info) if info.policy != Some(policy) => eprintln!(
                 "warning: bot {}: co-signer has policy {:?}, this server {:?}; signing is refused until they match",
                 r.bot, info.policy, policy

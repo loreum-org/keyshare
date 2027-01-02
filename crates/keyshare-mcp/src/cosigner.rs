@@ -100,6 +100,8 @@ pub struct CosignerService {
     gate: VersionGate,
     /// Last rejected policy file, so a bad file is logged once.
     last_rejected: Mutex<Option<String>>,
+    /// Request id of each signing session between start and finish, so finish is logged under it.
+    open_requests: Mutex<std::collections::HashMap<B256, String>>,
 }
 
 fn now() -> u64 {
@@ -116,7 +118,14 @@ impl CosignerService {
         let co = LocalCoSigner::new(share, &dir.join("spend.jsonl")).map_err(|e| e.to_string())?;
         let audit = AuditLog::open(dir.join("audit.jsonl")).map_err(|e| e.to_string())?;
         let gate = VersionGate::new(dir.join("policy.state.json"));
-        let service = Self { settings, co, audit: Mutex::new(audit), gate, last_rejected: Mutex::new(None) };
+        let service = Self {
+            settings,
+            co,
+            audit: Mutex::new(audit),
+            gate,
+            last_rejected: Mutex::new(None),
+            open_requests: Mutex::default(),
+        };
         let loaded = service.load_policy().map_err(|e| format!("policy {}: {e}", service.settings.policy.display()))?;
         service.apply(loaded)?;
         Ok(service)
@@ -217,18 +226,33 @@ impl CosignerService {
             AuditEvent::Requested,
             json!({ "caller": req.caller, "payload": req.payload, "policy": req.policy, "owner_approved": req.owner_approval.is_some(), "sign_id": req.sign_id }),
         );
+        let sign_id = req.sign_id;
         let out = self.co.start(req);
         match &out {
-            Ok(_) => self.log(&request_id, AuditEvent::Signed, json!({ "stage": "start" })),
+            // Signed is logged at finish, once the signature can actually be completed.
+            Ok(_) => {
+                let mut open = self.open_requests.lock().unwrap_or_else(|e| e.into_inner());
+                // Sessions the co-signer has already dropped (expired or finished) leave stale
+                // entries only if finish never came; keep the map bounded.
+                if open.len() >= 256 {
+                    open.clear();
+                }
+                open.insert(sign_id, request_id);
+            }
             Err(r) => self.log(&request_id, AuditEvent::Refused, json!(r)),
         }
         out
     }
 
     pub fn finish(&self, req: FinishRequest) -> Result<Broadcast3to4<Secp256k1>, Refusal> {
+        let request_id = self.open_requests.lock().unwrap_or_else(|e| e.into_inner()).remove(&req.sign_id);
         let out = self.co.finish(req.sign_id, req.round2);
-        if let Err(r) = &out {
-            self.log(&req.sign_id.to_string(), AuditEvent::Refused, json!({ "stage": "finish", "refusal": r }));
+        let id = request_id.unwrap_or_else(|| req.sign_id.to_string());
+        match &out {
+            Ok(_) => self.log(&id, AuditEvent::Signed, json!({ "sign_id": req.sign_id })),
+            Err(r) => {
+                self.log(&id, AuditEvent::Refused, json!({ "stage": "finish", "sign_id": req.sign_id, "refusal": r }))
+            }
         }
         out
     }
@@ -346,7 +370,12 @@ impl RemoteCoSigner {
             base.set_path(&format!("{}/", base.path()));
         }
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| "co-signer client needs a Tokio runtime")?;
-        let client = reqwest::Client::builder().timeout(CALL_TIMEOUT).build().map_err(|e| e.to_string())?;
+        // Never follow a redirect: signing traffic goes only to the configured URL.
+        let client = reqwest::Client::builder()
+            .timeout(CALL_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(Self { base, token, client, runtime })
     }
 
