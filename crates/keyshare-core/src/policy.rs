@@ -173,8 +173,10 @@ impl TypedDataValue {
         match self {
             Self::None => Ok(vec![]),
             Self::Cow => {
+                // A missing fee is zero; a present one that doesn't parse is refused.
+                let fee = if msg.get("feeAmount").is_none() { U256::ZERO } else { field_u256(msg, "feeAmount")? };
                 let amount = field_u256(msg, "sellAmount")?
-                    .checked_add(field_u256(msg, "feeAmount").unwrap_or(U256::ZERO))
+                    .checked_add(fee)
                     .ok_or_else(|| refuse(RefusalCode::Internal, "order amount overflow"))?;
                 Ok(vec![(token(field_address(msg, "sellToken")?), amount)])
             }
@@ -912,6 +914,16 @@ mod tests {
         assert_eq!(
             p.check(Action::TypedData(&make("Order", ok.clone())), 400 * MICROS_PER_USD, &prices()).unwrap_err().code,
             RefusalCode::CapExceeded
+        );
+        // A fee that doesn't parse is refused, never counted as zero.
+        let mut bad_fee = make("Order", ok.clone());
+        bad_fee.message["feeAmount"] = serde_json::json!("lots");
+        assert!(p.check(Action::TypedData(&bad_fee), 0, &prices()).is_err());
+        let mut no_fee = make("Order", ok.clone());
+        no_fee.message.as_object_mut().expect("object").remove("feeAmount");
+        assert_eq!(
+            p.check(Action::TypedData(&no_fee), 0, &prices()).expect("allowed").outflow_usd,
+            150 * MICROS_PER_USD
         );
         assert_eq!(check(&make("HyperliquidTransaction:UsdSend", ok)), Err(RefusalCode::DeniedPrimitive));
         // Same type name, another protocol's contract.
