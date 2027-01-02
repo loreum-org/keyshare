@@ -7,13 +7,64 @@ A bot's wallet can use a threshold key instead of a single private key. Key gene
 
 Every signature takes both. The co-signer is sent the whole request (the transaction, message or EIP-712 data), never just a hash. It computes the hash itself, checks the request against its own copy of the signed policy and its own spend total, and only then does its half of the signing. If either side says no, there is no signature.
 
-## Setting it up (testnet)
+## Making the key
 
 ```sh
 keyshare-mcp threshold-keygen ./keys      # writes keys/share.json and keys/cosigner.share.json
 ```
 
-It prints the wallet address. In the config, replace the bot's `key_env` with:
+It prints the wallet address. A bot has either `key_env` or `threshold`, not both. Nothing changes in the policy file.
+
+There are two ways to run the co-signer.
+
+## Co-signer on its own machine (recommended)
+
+The co-signer runs as its own service, `keyshare-mcp cosigner-serve`, on a different machine from the bot server. The bot server never has share 2.
+
+**1. Co-signer machine.** Copy `keys/cosigner.share.json` there, then delete it from the machine where you made the key. Also copy the signed policy (`policy.toml` and `policy.toml.sig`). Make a token:
+
+```sh
+keyshare-mcp new-token        # token goes to the bot server; credential_sha256 goes below
+```
+
+Write `cosigner.toml` (see `cosigner.example.toml`):
+
+```toml
+[cosigner]
+listen = "0.0.0.0:9090"
+state_dir = "./cosigner-state"
+share = "./cosigner.share.json"
+bot = "filltape"
+client_token_sha256 = "0x…"          # from new-token
+policy = "./policy.toml"
+policy_signers = ["0xYourOwnerAddress"]
+admin_keys = []                       # same owner keys as the bot server
+```
+
+```sh
+keyshare-mcp cosigner-serve cosigner.toml
+```
+
+Put HTTPS in front of it. The bot server refuses a plain `http://` co-signer unless it is on the same machine (localhost).
+
+**2. Bot server.** In the config:
+
+```toml
+[bots.filltape.threshold]
+share = "./keys/share.json"
+cosigner_url = "https://cosigner.example.com"
+cosigner_token_env = "FILLTAPE_COSIGNER_TOKEN"   # holds the token from new-token
+```
+
+At start the bot server asks the co-signer which address and policy it holds. A different address stops the server. A co-signer that doesn't answer, or holds another policy version, is a warning, and signing is refused until it's fixed.
+
+**Policy updates.** Sign the new version once, then copy `policy.toml` and `.sig` to both machines. Each one checks the owner's signature itself and reloads within a few seconds. Until both have the new version, signing is refused (`POLICY_MISMATCH`). This is safe, just briefly unavailable.
+
+**On Railway** (or any Docker host), run a second service from the same image with these variables: `KEYSHARE_COSIGNER_TOML` (the config above, with `share = "/data/cosigner.share.json"`, `policy = "/data/policy.toml"` and `state_dir = "/data/cosigner-state"`), `KEYSHARE_COSIGNER_SHARE` (the contents of `cosigner.share.json`; written once to the volume with mode 0600) and `KEYSHARE_POLICY` / `KEYSHARE_POLICY_SIG`. Give it its own volume. Remove `KEYSHARE_COSIGNER_SHARE` after the first start, since the share is then on the volume.
+
+What the co-signer keeps in its `state_dir`: its own spend log (daily totals), audit log (every request and its outcome), policy version record, and a ban marker if it ever catches the bot side cheating.
+
+## Co-signer inside the bot server (testnet only)
 
 ```toml
 [bots.filltape.threshold]
@@ -21,9 +72,7 @@ share = "./keys/share.json"
 cosigner_share = "./keys/cosigner.share.json"
 ```
 
-A bot has either `key_env` or `threshold`, not both. Nothing changes in the policy file.
-
-With this setup the co-signer runs **inside the connector**. It does its own policy check and keeps its own spend log (`state/cosigner/<bot>.spend.jsonl`), and it picks up each newly signed policy along with the wallet. But both shares are on one machine, so it protects nothing against someone who controls that machine. It is for trying threshold signing on testnet. A co-signer on a separate machine is the next step (see below).
+The co-signer still does its own policy check and keeps its own spend log (`state/cosigner/<bot>.spend.jsonl`). But both shares are on one machine, so it protects nothing against someone who controls that machine. Use it only to try threshold signing.
 
 ## Refreshing shares
 
@@ -49,10 +98,10 @@ On testnet this is cheap. The old address's history stays with the old address. 
 
 | If this is compromised | It can | It can't |
 |---|---|---|
-| **Bot host** (connector and share 1), with a separate co-signer | Ask for any signature; skip or lie in its own checks; wipe its own spend log and audit log | Get a signature the co-signer's policy refuses; reset the co-signer's daily total; replay a request id; get a signature for a different hash than the request the co-signer checked |
+| **Bot host** (connector and share 1), with the co-signer on its own machine | Ask for any signature; skip or lie in its own checks; wipe its own spend log and audit log | Get a signature the co-signer's policy refuses; reset the co-signer's daily total; replay a request id; get a signature for a different hash than the request the co-signer checked |
 | **Co-signer** (share 2) | Refuse to sign (the wallet stops); see every request | Sign anything alone; change what the bot asked for |
 | **A protocol module** (Hyperliquid, Uniswap) | Build a request for the connector to check | Reach any share: modules can't depend on the signer crate (`tests/boundary.rs`) |
-| **Both shares** (same machine today, or both backups stolen) | Everything: it is the full key | |
+| **Both shares** (in-process co-signer, or both backups stolen) | Everything: it is the full key | |
 | **One old share after a refresh** | Nothing | Combine with a new share |
 
 Other limits:
@@ -60,7 +109,8 @@ Other limits:
 - **Spend counts at the start.** The co-signer uses up the request id and records the spend before the signing rounds run. A request that then fails part-way (a dropped connection, a protocol error) still counts toward the co-signer's daily cap, but not the wallet's, so the co-signer can refuse for its daily limit while the wallet's total looks lower. Its request id can't be reused: retry with a new one. This errs on the safe side.
 - **Unfinished sessions** expire after 60 seconds (a late `finish` is refused), and a co-signer keeps at most 64 open.
 - **A cheating counterparty is banned.** If the protocol detects the other party misbehaving in a way that could leak key material, the co-signer refuses all further signing. The ban is saved next to its spend log (`<bot>.spend.banned`), so a restart doesn't clear it. Make a new key and move the funds.
-- **Where the co-signer's policy comes from.** The in-process co-signer is handed the policy the connector verified. A co-signer on another machine must verify the owner's signature on the policy file itself.
+- **Where the co-signer's policy comes from.** The co-signer service verifies the owner's signature on its own copy of the policy, against its own `policy_signers`. The in-process co-signer is handed the policy the connector verified.
+- **Key generation still happens on one machine.** Share 2 exists on the machine where you run `threshold-keygen` until you move it. Make the key on the co-signer machine, or a clean one, and move `share.json` to the bot server instead.
 - **The wallet checks the result.** The connector only returns a signature that recovers to the wallet's address.
 
 ## Library
@@ -79,7 +129,6 @@ Speed in a release build: key generation about 1 second, each signature about 10
 
 ## What's next
 
-- **A separate co-signer.** Run the co-signer as its own service, on another machine, holding only share 2 and its own copy of the signed policy. The protocol messages are already serializable (`CoSignRequest`, `CoSignStarted`), and the connector only needs a client that implements `CoSigner` over a network call.
 - **Key generation across two machines**, so share 2 never touches the bot host, even at setup.
 - **2-of-3** (bot, co-signer, owner backup) as in the [design](design.md).
 - A testnet run: sign and broadcast a Sepolia transaction from a threshold address.
