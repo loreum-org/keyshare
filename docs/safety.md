@@ -71,9 +71,9 @@ CI runs `cargo audit`. `.cargo/audit.toml` ignores RUSTSEC-2026-0387, an advisor
 
 Known gaps that are fine on testnet but must be closed first:
 
-- Gas isn't counted against the caps.
 - Deleting both the spend log and the anchor resets spending history.
 - Allowlisted typed-data orders (for example Seaport or CoW) count as $0.
+- On OP-Stack L2s (for example Base), the L1 data fee is paid outside `gas_limit × max_fee_per_gas`, so the caps don't count it.
 - Finished requests stay in the server's memory until restart; there is no expiry.
 - An owner approval isn't tied to one specific hold (see [Owner approvals](owner-approvals.md)).
 - Prices are a fixed table in the signed policy, not a live feed.
