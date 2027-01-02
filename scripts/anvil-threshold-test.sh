@@ -48,6 +48,7 @@ cat > co/cosigner.toml <<EOF
 [cosigner]
 listen = "127.0.0.1:9090"
 state_dir = "$W/co/state"
+spend_anchor = "$W/co-anchor/spend.anchor.json"
 share = "$W/co/cosigner.share.json"
 bot = "tss"
 client_token_sha256 = "$CO_HASH"

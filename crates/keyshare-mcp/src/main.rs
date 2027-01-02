@@ -81,6 +81,17 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 async fn cosigner_serve(path: &Path) -> Result<()> {
     use keyshare_mcp::cosigner::{self, CosignerConfig, CosignerService};
     let config = CosignerConfig::load(path)?;
+    match &config.cosigner.spend_anchor {
+        None => {
+            eprintln!("warning: no spend_anchor; deleting or restoring the state folder would reset the daily totals")
+        }
+        Some(a) if a.starts_with(&config.cosigner.state_dir) => {
+            eprintln!(
+                "warning: spend_anchor is inside state_dir; put it on another disk so a restored or deleted state dir is caught"
+            )
+        }
+        Some(_) => {}
+    }
     let svc = Arc::new(tokio::task::spawn_blocking(move || CosignerService::open(config.cosigner)).await??);
     let info = svc.info();
     eprintln!("co-signer for bot {}: {}", info.bot, info.address);

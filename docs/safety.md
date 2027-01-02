@@ -71,9 +71,9 @@ CI runs `cargo audit`. `.cargo/audit.toml` ignores RUSTSEC-2026-0387, an advisor
 
 Known gaps that are fine on testnet but must be closed first:
 
-- Deleting both the spend log and the anchor resets spending history.
+- For a bot with a single key (`key_env`), deleting both the spend log and the anchor resets spending history. A threshold bot with a separate co-signer doesn't have this gap: the co-signer keeps its own anchored totals (see [Threshold signing](threshold.md)).
 - On OP-Stack L2s (for example Base), the L1 data fee is paid outside `gas_limit × max_fee_per_gas`, so the caps don't count it.
 - An owner approval isn't tied to one specific hold (see [Owner approvals](owner-approvals.md)).
 - Prices are a fixed table in the signed policy, not a live feed.
 - Deleting `policy.state.json` lets an older signed policy load again. Keep old signed policies out of reach, or remove a compromised signer from `policy_signers`.
-- There is one key per bot, not 2-of-3 threshold signing. That is Phase 1.
+- Threshold keys are 2-of-2 (bot and co-signer). There is no owner backup share yet (2-of-3), and the threshold library has no public audit.

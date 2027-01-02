@@ -91,6 +91,7 @@ async fn start_cosigner(dir: &Path, share: &KeyShare, policy_src: &Path) -> Cosi
     let settings = CosignerSettings {
         listen: "127.0.0.1:0".into(),
         state_dir: dir.join("state"),
+        spend_anchor: Some(dir.join("anchor/spend.anchor.json")),
         share: dir.join("cosigner.share.json"),
         bot: "bot".into(),
         client_token_sha256: token_hash(TOKEN),
@@ -280,6 +281,7 @@ async fn two_machine_keygen_then_sign() {
     let settings = |share: PathBuf| CosignerSettings {
         listen: "127.0.0.1:0".into(),
         state_dir: co_dir.join("state"),
+        spend_anchor: None,
         share,
         bot: "bot".into(),
         client_token_sha256: token_hash(TOKEN),
@@ -322,4 +324,50 @@ async fn two_machine_keygen_then_sign() {
     let env = TxEnvelope::decode_2718(&mut raw.as_ref()).unwrap();
     let sig = *env.as_eip1559().unwrap().signature();
     assert_eq!(sig.recover_address_from_prehash(&send(10, 0).signature_hash()).unwrap(), bot_share.address());
+}
+
+/// The co-signer's own spend log is anchored too: deleting its state folder stops signing
+/// instead of starting its daily total over.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_the_cosigner_state_is_caught_by_its_anchor() {
+    let (_, co_share) = shares();
+    let dir = tempfile::tempdir().unwrap();
+    let bot_dir = dir.path().join("bot");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    let config = bot_config(&bot_dir, "state", "http://127.0.0.1:1", 1000);
+    let co_dir = dir.path().join("co");
+    let co = start_cosigner(&co_dir, co_share, &config.server.policy).await;
+    let config = Config::load(&rewrite_url(&bot_dir, &co.url)).unwrap();
+    let exec = keyshare_mcp::build(&config, env).await.unwrap();
+    sign(&exec, "a", send(10, 0)).await.unwrap();
+    drop(exec);
+    drop(co);
+
+    // Someone wipes the co-signer's state folder (but not its anchor, on another disk).
+    std::fs::remove_dir_all(co_dir.join("state")).unwrap();
+    let settings = CosignerSettings {
+        listen: "127.0.0.1:0".into(),
+        state_dir: co_dir.join("state"),
+        spend_anchor: Some(co_dir.join("anchor/spend.anchor.json")),
+        share: co_dir.join("cosigner.share.json"),
+        bot: "bot".into(),
+        client_token_sha256: token_hash(TOKEN),
+        policy: co_dir.join("policy.toml"),
+        policy_signers: vec![testing::owner().address()],
+        admin_keys: vec![],
+        policy_reload_secs: Some(0),
+    };
+    let svc = Arc::new(CosignerService::open(settings).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, cosigner::app(svc)).into_future());
+    let mut table: toml::Table =
+        toml::from_str(&std::fs::read_to_string(bot_dir.join("keyshare.toml")).unwrap()).unwrap();
+    let fresh = bot_dir.join("state-b").display().to_string();
+    table["server"].as_table_mut().unwrap().insert("state_dir".into(), fresh.into());
+    std::fs::write(bot_dir.join("keyshare.toml"), toml::to_string(&table).unwrap()).unwrap();
+    let config = Config::load(&rewrite_url(&bot_dir, &url)).unwrap();
+    let exec = keyshare_mcp::build(&config, env).await.unwrap();
+    let r = sign(&exec, "b", send(10, 1)).await.unwrap_err();
+    assert_eq!(r.code, RefusalCode::CounterBehindAnchor, "{r:?}");
 }

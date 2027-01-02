@@ -275,7 +275,7 @@ impl Config {
                 if let Some(dir) = log.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| ConfigError::Read(dir.to_path_buf(), e))?;
                 }
-                let co = Arc::new(LocalCoSigner::new(co_share, &log).map_err(|e| bad(e.to_string()))?);
+                let co = Arc::new(LocalCoSigner::new(co_share, &log, None).map_err(|e| bad(e.to_string()))?);
                 let signer = ThresholdSigner::new(share, co.clone()).map_err(|e| bad(e.to_string()))?;
                 Ok((Box::new(signer), BuiltCoSigner::Local(co)))
             }
